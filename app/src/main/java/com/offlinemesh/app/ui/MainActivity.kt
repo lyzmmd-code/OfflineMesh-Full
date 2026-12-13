@@ -8,8 +8,11 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -33,8 +36,12 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { res ->
         val btGranted = btPermissions().all { res[it] == true || ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
-        if (btGranted) ensureBluetoothEnabledAndStart()
-        else Toast.makeText(this, "يرجى منح أذونات البلوتوث", Toast.LENGTH_LONG).show()
+        if (btGranted) {
+            requestBatteryExemptionOnce()
+            ensureBluetoothEnabledAndStart()
+        } else {
+            Toast.makeText(this, "يرجى منح أذونات البلوتوث", Toast.LENGTH_LONG).show()
+        }
     }
 
     private val enableBtLauncher = registerForActivityResult(
@@ -102,8 +109,9 @@ class MainActivity : AppCompatActivity() {
 
         if (!hasAllPermissions()) {
             requestAllPermissions()
-        } else if (bluetoothAdapter?.isEnabled == true) {
-            MeshService.startServiceSafely(this)
+        } else {
+            requestBatteryExemptionOnce()
+            if (bluetoothAdapter?.isEnabled == true) MeshService.startServiceSafely(this)
         }
     }
 
@@ -125,8 +133,23 @@ class MainActivity : AppCompatActivity() {
         MeshService.onStateChanged = null
     }
 
+    private fun requestBatteryExemptionOnce() {
+        val prefs = getSharedPreferences("offlinemesh_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("asked_battery_opt", false)) return
+        prefs.edit().putBoolean("asked_battery_opt", true).apply()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    })
+                } catch (_: Exception) { }
+            }
+        }
+    }
+
     private fun setupChatsUi() {
-        // إخفاء شريط الإدخال السفلي القديم لأن المحادثة أصبحت في شاشة مستقلة لكل شخص
         (binding.etMessage.parent as? View)?.visibility = View.GONE
         (binding.btnSendFile.parent as? View)?.visibility = View.GONE
 
