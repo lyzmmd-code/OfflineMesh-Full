@@ -458,4 +458,17 @@ class MainActivity : AppCompatActivity() {
             var res = "file_${System.currentTimeMillis()}"
             contentResolver.query(uri, null, null, null, null)?.use { c ->
                 val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx != -1 &&
+                if (idx != -1 && c.moveToFirst()) res = c.getString(idx) ?: res
+            }
+            return res
+        }
+
+        fun cancel() { try { sock.close() } catch (_: IOException) {} }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { unregisterReceiver(discoveryReceiver) } catch (_: Exception) {}
+        acceptThread?.cancel(); disconnectAll()
+    }
+}
