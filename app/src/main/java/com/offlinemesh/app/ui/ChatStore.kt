@@ -1,318 +1,208 @@
 package com.offlinemesh.app.ui
 
-import android.app.Dialog
-import android.content.Intent
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.net.Uri
-import android.os.Bundle
-import android.text.InputType
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.*
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import java.io.File
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 
-class ChatActivity : AppCompatActivity() {
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val isMine: Boolean,
+    val text: String,
+    val thumbPath: String?,
+    val fullUri: String?,
+    val isImage: Boolean,
+    val timestamp: Long,
+    val status: String = "sent"
+)
 
-    private lateinit var peerAddress: String
-    private lateinit var peerName: String
+data class ChatThreadSummary(
+    val address: String,
+    val name: String,
+    val lastMessage: String,
+    val lastTimestamp: Long,
+    val unreadCount: Int
+)
 
-    private lateinit var tvSubtitle: TextView
-    private lateinit var btnConnToggle: TextView
-    private lateinit var messagesBox: LinearLayout
-    private lateinit var scrollView: ScrollView
-    private lateinit var etMsg: EditText
+object ChatStore {
+    private const val PREFS_NAME = "offlinemesh_chats_db"
+    private const val KEY_CHATS_INDEX = "chats_index"
 
-    private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            val i = Intent(this, MeshService::class.java).apply {
-                action = MeshService.ACTION_QUEUE_FILE
-                putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
-                putExtra(MeshService.EXTRA_NAME, peerName)
-                putExtra(MeshService.EXTRA_URI, uri.toString())
+    @Synchronized
+    fun ensureContact(context: Context, address: String, name: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val existing = indexObj.optJSONObject(address)
+        if (existing == null) {
+            val item = JSONObject().apply {
+                put("name", name)
+                put("lastMessage", "ابدأ المحادثة الآن...")
+                put("lastTimestamp", System.currentTimeMillis())
+                put("unreadCount", 0)
             }
-            startService(i)
+            indexObj.put(address, item)
+        } else if (name.isNotBlank() && name != "جهاز" && name != address) {
+            existing.put("name", name)
+            indexObj.put(address, existing)
         }
+        prefs.edit().putString(KEY_CHATS_INDEX, indexObj.toString()).apply()
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        peerAddress = intent.getStringExtra(MeshService.EXTRA_ADDRESS) ?: ""
-        peerName = intent.getStringExtra(MeshService.EXTRA_NAME) ?: peerAddress
+    @Synchronized
+    fun addMessage(
+        context: Context,
+        address: String,
+        name: String,
+        msg: ChatMessage,
+        markUnread: Boolean
+    ) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val msgKey = "msgs_$address"
+        val arr = JSONArray(prefs.getString(msgKey, "[]") ?: "[]")
 
-        buildWhatsappUi()
-        renderMessages()
+        val msgJson = JSONObject().apply {
+            put("id", msg.id)
+            put("isMine", msg.isMine)
+            put("text", msg.text)
+            put("thumbPath", msg.thumbPath ?: "")
+            put("fullUri", msg.fullUri ?: "")
+            put("isImage", msg.isImage)
+            put("timestamp", msg.timestamp)
+            put("status", msg.status)
+        }
+        arr.put(msgJson)
+
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val existing = indexObj.optJSONObject(address)
+        val oldName = existing?.optString("name", "") ?: ""
+        val finalName = if (name.isNotBlank() && name != "جهاز" && name != address) name
+                        else if (oldName.isNotBlank()) oldName else address
+        val oldUnread = existing?.optInt("unreadCount", 0) ?: 0
+        val newUnread = if (markUnread) oldUnread + 1 else oldUnread
+
+        val preview = if (msg.isMine && msg.status == "pending") "🕒 ${msg.text}" else msg.text
+        val summaryJson = JSONObject().apply {
+            put("name", finalName)
+            put("lastMessage", preview)
+            put("lastTimestamp", msg.timestamp)
+            put("unreadCount", newUnread)
+        }
+        indexObj.put(address, summaryJson)
+
+        prefs.edit()
+            .putString(msgKey, arr.toString())
+            .putString(KEY_CHATS_INDEX, indexObj.toString())
+            .apply()
     }
 
-    override fun onResume() {
-        super.onResume()
-        MeshService.activeChatAddress = peerAddress
-        ChatStore.markAsRead(this, peerAddress)
-        MeshService.onStateChanged = {
-            ChatStore.markAsRead(this, peerAddress)
-            updateHeaderState()
-            renderMessages()
+    @Synchronized
+    fun getMessages(context: Context, address: String): List<ChatMessage> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = JSONArray(prefs.getString("msgs_$address", "[]") ?: "[]")
+        val list = mutableListOf<ChatMessage>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val ts = o.optLong("timestamp", System.currentTimeMillis())
+            list.add(
+                ChatMessage(
+                    id = o.optString("id", "${i}_$ts"),
+                    isMine = o.optBoolean("isMine", false),
+                    text = o.optString("text", ""),
+                    thumbPath = o.optString("thumbPath", "").ifEmpty { null },
+                    fullUri = o.optString("fullUri", "").ifEmpty { null },
+                    isImage = o.optBoolean("isImage", false),
+                    timestamp = ts,
+                    status = o.optString("status", "sent")
+                )
+            )
         }
-        updateHeaderState()
-        renderMessages()
+        return list
     }
 
-    override fun onPause() {
-        super.onPause()
-        if (MeshService.activeChatAddress == peerAddress) MeshService.activeChatAddress = null
-        MeshService.onStateChanged = null
+    @Synchronized
+    fun getPendingMessages(context: Context, address: String): List<ChatMessage> {
+        return getMessages(context, address).filter { it.isMine && it.status == "pending" }
     }
 
-    private fun buildWhatsappUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#ECE5DD"))
-        }
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#075E54"))
-            setPadding(dp(10), dp(10), dp(12), dp(10))
-        }
-
-        val btnBack = TextView(this).apply {
-            text = "←"
-            textSize = 22f
-            setTextColor(Color.WHITE)
-            setPadding(dp(6), dp(4), dp(12), dp(4))
-            setOnClickListener { finish() }
-        }
-        topBar.addView(btnBack)
-
-        val avatar = TextView(this).apply {
-            text = peerName.take(1).uppercase()
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#075E54"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#DCF8C6"))
+    @Synchronized
+    fun getAddressesWithPending(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val result = mutableListOf<String>()
+        val keys = indexObj.keys()
+        while (keys.hasNext()) {
+            val addr = keys.next()
+            if (getPendingMessages(context, addr).isNotEmpty()) {
+                result.add(addr)
             }
         }
-        topBar.addView(avatar)
-
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(10)
-            }
-        }
-        val tvName = TextView(this).apply {
-            text = peerName
-            textSize = 17f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-        }
-        tvSubtitle = TextView(this).apply {
-            text = "في انتظار الاتصال"
-            textSize = 12f
-            setTextColor(Color.parseColor("#D0ECE8"))
-        }
-        titleCol.addView(tvName)
-        titleCol.addView(tvSubtitle)
-        topBar.addView(titleCol)
-
-        btnConnToggle = TextView(this).apply {
-            text = "اتصال"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#128C7E"))
-            }
-            setOnClickListener {
-                if (MeshService.connectedAddress == peerAddress) {
-                    startService(Intent(this@ChatActivity, MeshService::class.java).apply {
-                        action = MeshService.ACTION_DISCONNECT
-                    })
-                } else {
-                    startService(Intent(this@ChatActivity, MeshService::class.java).apply {
-                        action = MeshService.ACTION_CONNECT
-                        putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
-                    })
-                }
-            }
-        }
-        topBar.addView(btnConnToggle)
-        root.addView(topBar)
-
-        scrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        messagesBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        scrollView.addView(messagesBox)
-        root.addView(scrollView)
-
-        val bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(8))
-            setBackgroundColor(Color.parseColor("#F0F0F0"))
-        }
-
-        val btnAttach = TextView(this).apply {
-            text = "📎"
-            textSize = 22f
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
-            setOnClickListener { filePicker.launch("*/*") }
-        }
-        bottomBar.addView(btnAttach)
-
-        etMsg = EditText(this).apply {
-            hint = "اكتب رسالة..."
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            maxLines = 4
-            textSize = 15f
-            setTextColor(Color.BLACK)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(22).toFloat()
-                setColor(Color.WHITE)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-                marginEnd = dp(6)
-            }
-        }
-        bottomBar.addView(etMsg)
-
-        val btnSend = TextView(this).apply {
-            text = "➤"
-            textSize = 19f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#00897B"))
-            }
-            setOnClickListener {
-                val txt = etMsg.text.toString().trim()
-                if (txt.isEmpty()) return@setOnClickListener
-                etMsg.setText("")
-                startService(Intent(this@ChatActivity, MeshService::class.java).apply {
-                    action = MeshService.ACTION_QUEUE_TEXT
-                    putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
-                    putExtra(MeshService.EXTRA_NAME, peerName)
-                    putExtra(MeshService.EXTRA_TEXT, txt)
-                })
-            }
-        }
-        bottomBar.addView(btnSend)
-        root.addView(bottomBar)
-
-        setContentView(root)
+        return result
     }
 
-    private fun updateHeaderState() {
-        val isConnected = MeshService.connectedAddress == peerAddress
-        tvSubtitle.text = if (isConnected) "متصل الآن 🟢" else "غير متصل (الإرسال التلقائي مفعّل)"
-        btnConnToggle.text = if (isConnected) "قطع" else "اتصال"
-    }
-
-    private fun renderMessages() {
-        val list = ChatStore.getMessages(this, peerAddress)
-        messagesBox.removeAllViews()
-
-        for (m in list) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = if (m.isMine) Gravity.END else Gravity.START
-                setPadding(0, dp(3), 0, dp(3))
+    @Synchronized
+    fun markMessageSent(context: Context, address: String, messageId: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val msgKey = "msgs_$address"
+        val arr = JSONArray(prefs.getString(msgKey, "[]") ?: "[]")
+        var lastText = ""
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("id") == messageId) {
+                o.put("status", "sent")
             }
-
-            val bubble = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(8), dp(12), dp(6))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(14).toFloat()
-                    setColor(Color.parseColor(if (m.isMine) "#DCF8C6" else "#FFFFFF"))
-                }
+            if (i == arr.length() - 1) {
+                lastText = o.optString("text", "")
             }
-
-            if (m.isImage && m.thumbPath != null && File(m.thumbPath).exists()) {
-                val bmp = BitmapFactory.decodeFile(m.thumbPath)
-                if (bmp != null) {
-                    val iv = ImageView(this).apply {
-                        setImageBitmap(bmp)
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        layoutParams = LinearLayout.LayoutParams(dp(210), dp(210)).apply {
-                            bottomMargin = dp(4)
-                        }
-                        setOnClickListener { openFullImage(m.fullUri, m.thumbPath) }
-                    }
-                    bubble.addView(iv)
-                }
-            }
-
-            val tvText = TextView(this).apply {
-                text = m.text
-                textSize = 15f
-                setTextColor(Color.parseColor("#111111"))
-            }
-            bubble.addView(tvText)
-
-            val tick = if (!m.isMine) "" else if (m.status == "pending") " 🕒" else " ✓"
-            val tvTime = TextView(this).apply {
-                text = ChatStore.formatTime(m.timestamp) + tick
-                textSize = 10f
-                setTextColor(Color.parseColor("#667781"))
-                gravity = Gravity.END
-            }
-            bubble.addView(tvTime)
-
-            row.addView(bubble)
-            messagesBox.addView(row)
         }
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun openFullImage(uriStr: String?, fallbackPath: String) {
-        try {
-            if (!uriStr.isNullOrBlank() && uriStr.startsWith("content://")) {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(uriStr), "image/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(intent)
-                return
-            }
-        } catch (_: Exception) { }
-
-        val filePath = if (!uriStr.isNullOrBlank() && File(uriStr).exists()) uriStr else fallbackPath
-        val bmp = BitmapFactory.decodeFile(filePath) ?: return
-        Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-            val iv = ImageView(this@ChatActivity).apply {
-                setImageBitmap(bmp)
-                setBackgroundColor(Color.BLACK)
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                setOnClickListener { dismiss() }
-            }
-            setContentView(iv)
-            show()
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val existing = indexObj.optJSONObject(address)
+        if (existing != null && lastText.isNotBlank()) {
+            existing.put("lastMessage", lastText)
+            indexObj.put(address, existing)
         }
+        prefs.edit()
+            .putString(msgKey, arr.toString())
+            .putString(KEY_CHATS_INDEX, indexObj.toString())
+            .apply()
     }
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+    @Synchronized
+    fun getAllChats(context: Context): List<ChatThreadSummary> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val list = mutableListOf<ChatThreadSummary>()
+        val keys = indexObj.keys()
+        while (keys.hasNext()) {
+            val addr = keys.next()
+            val o = indexObj.getJSONObject(addr)
+            list.add(
+                ChatThreadSummary(
+                    address = addr,
+                    name = o.optString("name", addr),
+                    lastMessage = o.optString("lastMessage", ""),
+                    lastTimestamp = o.optLong("lastTimestamp", 0L),
+                    unreadCount = o.optInt("unreadCount", 0)
+                )
+            )
+        }
+        return list.sortedByDescending { it.lastTimestamp }
+    }
+
+    @Synchronized
+    fun markAsRead(context: Context, address: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val existing = indexObj.optJSONObject(address) ?: return
+        existing.put("unreadCount", 0)
+        indexObj.put(address, existing)
+        prefs.edit().putString(KEY_CHATS_INDEX, indexObj.toString()).apply()
+    }
+
+    fun formatTime(timestamp: Long): String {
+        if (timestamp <= 0L) return ""
+        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestamp))
+    }
 }
