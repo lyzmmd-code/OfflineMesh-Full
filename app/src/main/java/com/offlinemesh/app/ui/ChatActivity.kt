@@ -113,7 +113,7 @@ class ChatActivity : AppCompatActivity() {
         }
         val tvName = TextView(this).apply {
             text = peerName
-            textSize = 17f
+            textSize = 16f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
@@ -137,9 +137,10 @@ class ChatActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#128C7E"))
             }
             setOnClickListener {
-                if (MeshService.connectedAddress == peerAddress) {
+                if (MeshService.isPeerConnected(peerAddress)) {
                     startService(Intent(this@ChatActivity, MeshService::class.java).apply {
                         action = MeshService.ACTION_DISCONNECT
+                        putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
                     })
                 } else {
                     startService(Intent(this@ChatActivity, MeshService::class.java).apply {
@@ -225,9 +226,14 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun updateHeaderState() {
-        val isConnected = MeshService.connectedAddress == peerAddress
-        tvSubtitle.text = if (isConnected) "متصل الآن 🟢" else "غير متصل (الإرسال التلقائي مفعّل)"
-        btnConnToggle.text = if (isConnected) "قطع" else "اتصال"
+        val count = MeshService.connectedPeers.size
+        val direct = MeshService.isPeerConnected(peerAddress)
+        tvSubtitle.text = when {
+            direct -> "متصل مباشرة 🟢"
+            count > 0 -> "متاح للتمرير عبر $count هواتف وسيطة 🔗"
+            else -> "غير متصل (الإرسال التلقائي مفعّل)"
+        }
+        btnConnToggle.text = if (direct) "قطع" else "اتصال"
     }
 
     private fun renderMessages() {
@@ -272,11 +278,16 @@ class ChatActivity : AppCompatActivity() {
             }
             bubble.addView(tvText)
 
-            val tick = if (!m.isMine) "" else if (m.status == "pending") " 🕒" else " ✓"
+            val tick = when {
+                !m.isMine -> ""
+                m.status == "pending" -> " 🕒"
+                m.status == "delivered" -> " ✓✓"
+                else -> " ✓"
+            }
             val tvTime = TextView(this).apply {
                 text = ChatStore.formatTime(m.timestamp) + tick
                 textSize = 10f
-                setTextColor(Color.parseColor("#667781"))
+                setTextColor(Color.parseColor(if (m.status == "delivered") "#0288D1" else "#667781"))
                 gravity = Gravity.END
             }
             bubble.addView(tvTime)
