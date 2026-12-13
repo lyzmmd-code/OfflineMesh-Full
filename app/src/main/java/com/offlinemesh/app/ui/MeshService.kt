@@ -26,8 +26,8 @@ class MeshService : Service() {
         const val ACTION_STOP = "com.offlinemesh.ACTION_STOP"
         const val ACTION_CONNECT = "com.offlinemesh.ACTION_CONNECT"
         const val ACTION_DISCONNECT = "com.offlinemesh.ACTION_DISCONNECT"
-        const val ACTION_SEND_TEXT = "com.offlinemesh.ACTION_SEND_TEXT"
-        const val ACTION_SEND_FILE = "com.offlinemesh.ACTION_SEND_FILE"
+        const val ACTION_QUEUE_TEXT = "com.offlinemesh.ACTION_QUEUE_TEXT"
+        const val ACTION_QUEUE_FILE = "com.offlinemesh.ACTION_QUEUE_FILE"
 
         const val EXTRA_ADDRESS = "extra_address"
         const val EXTRA_NAME = "extra_name"
@@ -37,11 +37,12 @@ class MeshService : Service() {
         private const val CHANNEL_BG = "mesh_bg_service"
         private const val CHANNEL_MSG = "mesh_new_messages"
         private const val BG_NOTIF_ID = 1001
+        private const val WAKE_NOTIF_ID = 1002
 
         var isRunning = false
         var connectedAddress: String? = null
         var connectedName: String? = null
-        var statusText: String = "جاهز لاستقبال الاتصالات في الخلفية"
+        var statusText: String = "جاهز لاستقبال الرسائل في الخلفية"
         var activeChatAddress: String? = null
         var onStateChanged: (() -> Unit)? = null
 
@@ -49,12 +50,38 @@ class MeshService : Service() {
             try {
                 val i = Intent(context, MeshService::class.java).apply { action = ACTION_START }
                 ContextCompat.startForegroundService(context, i)
-            } catch (_: Exception) { }
+            } catch (_: Exception) {
+                showWakeupNotification(context)
+            }
         }
 
         fun stopServiceSafely(context: Context) {
             try {
                 context.stopService(Intent(context, MeshService::class.java))
+            } catch (_: Exception) { }
+        }
+
+        private fun showWakeupNotification(context: Context) {
+            try {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    nm.createNotificationChannel(
+                        NotificationChannel(CHANNEL_MSG, "الرسائل والصور الواردة", NotificationManager.IMPORTANCE_HIGH)
+                    )
+                }
+                val pi = PendingIntent.getActivity(
+                    context, 99,
+                    Intent(context, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val n = NotificationCompat.Builder(context, CHANNEL_MSG)
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle("البلوتوث مفعل")
+                    .setContentText("اضغط لتفعيل استقبال رسائل OfflineMesh في الخلفية")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                nm.notify(WAKE_NOTIF_ID, n)
             } catch (_: Exception) { }
         }
     }
@@ -65,6 +92,18 @@ class MeshService : Service() {
     private var connectThread: ConnectThread? = null
     private var connectedThread: ConnectedThread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val retryRunnable = object : Runnable {
+        override fun run() {
+            if (isRunning && bluetoothAdapter?.isEnabled == true && connectedThread == null && connectThread == null) {
+                val pendingAddrs = ChatStore.getAddressesWithPending(this@MeshService)
+                if (pendingAddrs.isNotEmpty()) {
+                    connectToAddress(pendingAddrs.first(), silent = true)
+                }
+            }
+            mainHandler.postDelayed(this, 8000L)
+        }
+    }
 
     private val btReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -85,16 +124,17 @@ class MeshService : Service() {
         val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         bluetoothAdapter = btManager?.adapter
         ContextCompat.registerReceiver(
-            this,
-            btReceiver,
-            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-            ContextCompat.RECEIVER_EXPORTED
+            this, btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
         )
+        mainHandler.postDelayed(retryRunnable, 3000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground("جاهز لاستقبال الرسائل في الخلفية")
         if (bluetoothAdapter?.isEnabled != true) {
+            if (intent?.action == ACTION_QUEUE_TEXT || intent?.action == ACTION_QUEUE_FILE) {
+                handleOfflineQueueIntent(intent)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -103,19 +143,29 @@ class MeshService : Service() {
         when (intent?.action) {
             ACTION_CONNECT -> {
                 val addr = intent.getStringExtra(EXTRA_ADDRESS)
-                if (!addr.isNullOrBlank()) connectToAddress(addr)
+                if (!addr.isNullOrBlank()) connectToAddress(addr, silent = false)
             }
             ACTION_DISCONNECT -> {
                 disconnectAll()
                 updateStatus("تم قطع الاتصال (الاستقبال نشط)")
             }
-            ACTION_SEND_TEXT -> {
-                val txt = intent.getStringExtra(EXTRA_TEXT)
-                if (!txt.isNullOrBlank()) Thread { connectedThread?.sendText(txt) }.start()
+            ACTION_QUEUE_TEXT -> {
+                val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return START_STICKY
+                val name = intent.getStringExtra(EXTRA_NAME) ?: addr
+                val txt = intent.getStringExtra(EXTRA_TEXT) ?: return START_STICKY
+                val msg = ChatMessage(isMine = true, text = txt, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "pending")
+                ChatStore.addMessage(this, addr, name, msg, markUnread = false)
+                notifyUi()
+                triggerDelivery(addr)
             }
-            ACTION_SEND_FILE -> {
-                val uriStr = intent.getStringExtra(EXTRA_URI)
-                if (!uriStr.isNullOrBlank()) Thread { connectedThread?.sendFile(Uri.parse(uriStr)) }.start()
+            ACTION_QUEUE_FILE -> {
+                val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return START_STICKY
+                val name = intent.getStringExtra(EXTRA_NAME) ?: addr
+                val uriStr = intent.getStringExtra(EXTRA_URI) ?: return START_STICKY
+                Thread {
+                    queueFileLocally(addr, name, Uri.parse(uriStr))
+                    triggerDelivery(addr)
+                }.start()
             }
             ACTION_STOP -> {
                 disconnectAll()
@@ -125,10 +175,59 @@ class MeshService : Service() {
         return START_STICKY
     }
 
+    private fun handleOfflineQueueIntent(intent: Intent) {
+        val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return
+        val name = intent.getStringExtra(EXTRA_NAME) ?: addr
+        if (intent.action == ACTION_QUEUE_TEXT) {
+            val txt = intent.getStringExtra(EXTRA_TEXT) ?: return
+            val msg = ChatMessage(isMine = true, text = txt, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "pending")
+            ChatStore.addMessage(this, addr, name, msg, markUnread = false)
+            notifyUi()
+        } else if (intent.action == ACTION_QUEUE_FILE) {
+            val uriStr = intent.getStringExtra(EXTRA_URI) ?: return
+            Thread { queueFileLocally(addr, name, Uri.parse(uriStr)) }.start()
+        }
+    }
+
+    private fun queueFileLocally(addr: String, peerName: String, uri: Uri) {
+        try {
+            val fileName = getFileName(uri)
+            val mime = contentResolver.getType(uri) ?: ""
+            val isImg = isImageName(fileName) || mime.startsWith("image/")
+            val outboxDir = File(filesDir, "outbox").apply { mkdirs() }
+            val cachedFile = File(outboxDir, "${System.currentTimeMillis()}_$fileName")
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(cachedFile).use { output -> input.copyTo(output) }
+            } ?: return
+
+            val thumbPath = if (isImg) saveCachedThumbFromFile(cachedFile) else null
+            val label = if (isImg) "📷 صورة: $fileName" else "📎 ملف: $fileName"
+            val msg = ChatMessage(
+                isMine = true,
+                text = label,
+                thumbPath = thumbPath,
+                fullUri = cachedFile.absolutePath,
+                isImage = isImg,
+                timestamp = System.currentTimeMillis(),
+                status = "pending"
+            )
+            ChatStore.addMessage(this, addr, peerName, msg, markUnread = false)
+            notifyUi()
+        } catch (_: Exception) { }
+    }
+
+    private fun triggerDelivery(addr: String) {
+        val active = connectedThread
+        if (connectedAddress == addr && active != null) {
+            Thread { active.flushPendingQueue() }.start()
+        } else {
+            connectToAddress(addr, silent = true)
+        }
+    }
+
     private fun startInForeground(contentText: String) {
         val openAppIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_BG)
@@ -149,13 +248,8 @@ class MeshService : Service() {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_BG, "عمل التطبيق في الخلفية", NotificationManager.IMPORTANCE_LOW)
-            )
-            val msgChannel = NotificationChannel(CHANNEL_MSG, "الرسائل والصور الواردة", NotificationManager.IMPORTANCE_HIGH).apply {
-                enableVibration(true)
-            }
-            nm.createNotificationChannel(msgChannel)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_BG, "عمل التطبيق في الخلفية", NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_MSG, "الرسائل والصور الواردة", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
         }
     }
 
@@ -172,29 +266,33 @@ class MeshService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun connectToAddress(address: String) {
-        if (!hasBtPermission()) return
+    private fun connectToAddress(address: String, silent: Boolean) {
+        if (!hasBtPermission() || bluetoothAdapter?.isEnabled != true) return
         val device = try { bluetoothAdapter?.getRemoteDevice(address) } catch (_: Exception) { null } ?: return
         bluetoothAdapter?.cancelDiscovery()
         connectThread?.cancel()
         connectedThread?.cancel()
         val label = device.name ?: address
         ChatStore.ensureContact(this, address, label)
-        updateStatus("جارٍ الاتصال بـ $label...")
-        connectThread = ConnectThread(device).also { it.start() }
+        if (!silent) updateStatus("جارٍ الاتصال بـ $label...")
+        connectThread = ConnectThread(device, silent).also { it.start() }
     }
 
     @SuppressLint("MissingPermission")
     private fun manageSocket(s: BluetoothSocket) {
         connectedThread?.cancel()
+        connectThread = null
         val addr = s.remoteDevice?.address ?: "unknown"
         val name = s.remoteDevice?.name ?: addr
         connectedAddress = addr
         connectedName = name
         ChatStore.ensureContact(this, addr, name)
-        connectedThread = ConnectedThread(s, addr, name).also { it.start() }
+        val ct = ConnectedThread(s, addr, name)
+        connectedThread = ct
+        ct.start()
         startInForeground("متصل الآن مع: $name")
         updateStatus("متصل بنجاح مع: $name")
+        Thread { ct.flushPendingQueue() }.start()
     }
 
     private fun disconnectAll() {
@@ -225,10 +323,7 @@ class MeshService : Service() {
             putExtra(EXTRA_NAME, senderName)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(
-            this, senderAddress.hashCode(), chatIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = PendingIntent.getActivity(this, senderAddress.hashCode(), chatIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notif = NotificationCompat.Builder(this, CHANNEL_MSG)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle(senderName)
@@ -238,9 +333,7 @@ class MeshService : Service() {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(senderAddress.hashCode(), notif)
+        getSystemService(NotificationManager::class.java).notify(senderAddress.hashCode(), notif)
     }
 
     @SuppressLint("MissingPermission")
@@ -260,7 +353,7 @@ class MeshService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private inner class ConnectThread(d: BluetoothDevice) : Thread() {
+    private inner class ConnectThread(d: BluetoothDevice, private val silent: Boolean) : Thread() {
         private val sock: BluetoothSocket? = try { d.createRfcommSocketToServiceRecord(appUuid) } catch (_: IOException) { null }
         override fun run() {
             val s = sock ?: return
@@ -268,7 +361,8 @@ class MeshService : Service() {
                 s.connect()
                 manageSocket(s)
             } catch (_: IOException) {
-                updateStatus("تعذر الاتصال: تأكد من فتح البلوتوث في الهاتف الآخر")
+                connectThread = null
+                if (!silent) updateStatus("الطرف الآخر غير متصل — الرسائل محفوظة وستُرسل تلقائياً")
                 try { s.close() } catch (_: IOException) {}
             }
         }
@@ -292,7 +386,7 @@ class MeshService : Service() {
                             val unread = activeChatAddress != peerAddress
                             ChatStore.addMessage(
                                 this@MeshService, peerAddress, peerName,
-                                ChatMessage(false, txt, null, null, false, System.currentTimeMillis()),
+                                ChatMessage(isMine = false, text = txt, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "sent"),
                                 markUnread = unread
                             )
                             showMessageNotification(peerAddress, peerName, txt)
@@ -304,51 +398,49 @@ class MeshService : Service() {
                     if (connectedAddress == peerAddress) {
                         connectedAddress = null
                         connectedName = null
+                        connectedThread = null
                         startInForeground("جاهز لاستقبال الرسائل في الخلفية")
-                        updateStatus("انقطع الاتصال مع $peerName")
+                        updateStatus("بانتظار اتصال $peerName")
                     }
                     break
                 }
             }
         }
 
-        fun sendText(txt: String) {
-            try {
-                synchronized(outS) { outS.writeInt(1); outS.writeUTF(txt); outS.flush() }
-                ChatStore.addMessage(
-                    this@MeshService, peerAddress, peerName,
-                    ChatMessage(true, txt, null, null, false, System.currentTimeMillis()),
-                    markUnread = false
-                )
-                notifyUi()
-            } catch (_: IOException) { updateStatus("فشل إرسال الرسالة") }
-        }
-
-        fun sendFile(uri: Uri) {
-            try {
-                val name = getFileName(uri)
-                val mime = contentResolver.getType(uri) ?: ""
-                val isImg = isImageName(name) || mime.startsWith("image/")
-                updateStatus("جارٍ إرسال: $name...")
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
-                synchronized(outS) {
-                    outS.writeInt(2); outS.writeUTF(name); outS.writeLong(bytes.size.toLong()); outS.write(bytes); outS.flush()
+        @Synchronized
+        fun flushPendingQueue() {
+            val pending = ChatStore.getPendingMessages(this@MeshService, peerAddress)
+            for (m in pending) {
+                try {
+                    if (m.fullUri != null) {
+                        val f = File(m.fullUri)
+                        if (!f.exists()) {
+                            ChatStore.markMessageSent(this@MeshService, peerAddress, m.id)
+                            continue
+                        }
+                        val cleanName = f.name.substringAfter("_", f.name)
+                        val bytes = f.readBytes()
+                        synchronized(outS) {
+                            outS.writeInt(2); outS.writeUTF(cleanName); outS.writeLong(bytes.size.toLong()); outS.write(bytes); outS.flush()
+                        }
+                    } else {
+                        synchronized(outS) {
+                            outS.writeInt(1); outS.writeUTF(m.text); outS.flush()
+                        }
+                    }
+                    ChatStore.markMessageSent(this@MeshService, peerAddress, m.id)
+                    notifyUi()
+                } catch (_: IOException) {
+                    break
                 }
-                val thumbPath = if (isImg) saveCachedThumb(bytes) else null
-                val label = if (isImg) "📷 صورة: $name" else "📎 ملف: $name"
-                ChatStore.addMessage(
-                    this@MeshService, peerAddress, peerName,
-                    ChatMessage(true, label, thumbPath, uri.toString(), isImg, System.currentTimeMillis()),
-                    markUnread = false
-                )
-                updateStatus("تم الإرسال إلى $peerName")
-            } catch (_: Exception) { updateStatus("فشل إرسال الملف") }
+            }
         }
 
         private fun receiveFile(name: String, size: Long) {
             updateStatus("جارٍ استقبال: $name...")
             try {
-                val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
+                
+                   val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
                 val isImg = isImageName(name) || mime.startsWith("image/")
                 var savedUri: Uri? = null
                 var savedFile: File? = null
@@ -384,19 +476,12 @@ class MeshService : Service() {
 
                 ChatStore.addMessage(
                     this@MeshService, peerAddress, peerName,
-                    ChatMessage(false, label, thumbPath, finalUri?.toString(), isImg, System.currentTimeMillis()),
+                    ChatMessage(isMine = false, text = label, thumbPath = thumbPath, fullUri = finalUri?.toString(), isImage = isImg, timestamp = System.currentTimeMillis(), status = "sent"),
                     markUnread = unread
                 )
                 showMessageNotification(peerAddress, peerName, label)
                 updateStatus("حُفظ في Download/OfflineMesh")
             } catch (_: Exception) { updateStatus("خطأ في حفظ الملف") }
-        }
-
-        private fun saveCachedThumb(bytes: ByteArray): String? {
-            return try {
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-                writeThumbFile(bmp)
-            } catch (_: Exception) { null }
         }
 
         private fun saveCachedThumbFromUri(uri: Uri): String? {
@@ -408,9 +493,7 @@ class MeshService : Service() {
 
         private fun writeThumbFile(bmp: Bitmap): String {
             val scale = 420f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
-            } else bmp
+            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
             val f = File(cacheDir, "th_${System.currentTimeMillis()}.jpg")
             FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
             return f.absolutePath
@@ -421,21 +504,33 @@ class MeshService : Service() {
             return l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp") || l.endsWith(".gif")
         }
 
-        private fun getFileName(uri: Uri): String {
-            var res = "file_${System.currentTimeMillis()}"
-            contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx != -1 && c.moveToFirst()) res = c.getString(idx) ?: res
-            }
-            return res
-        }
-
         fun cancel() { try { sock.close() } catch (_: IOException) {} }
+    }
+
+    private fun saveCachedThumbFromFile(file: File): String? {
+        return try {
+            val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+            val scale = 420f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+            val f = File(cacheDir, "th_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+            f.absolutePath
+        } catch (_: Exception) { null }
+    }
+
+    private fun getFileName(uri: Uri): String {
+        var res = "file_${System.currentTimeMillis()}"
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx != -1 && c.moveToFirst()) res = c.getString(idx) ?: res
+        }
+        return res
     }
 
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        mainHandler.removeCallbacks(retryRunnable)
         try { unregisterReceiver(btReceiver) } catch (_: Exception) {}
         acceptThread?.cancel(); acceptThread = null
         disconnectAll()
