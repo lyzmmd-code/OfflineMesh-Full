@@ -35,7 +35,9 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { res ->
-        val btGranted = btPermissions().all { res[it] == true || ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        val btGranted = btPermissions().all {
+            res[it] == true || ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
         if (btGranted) {
             requestBatteryExemptionOnce()
             ensureBluetoothEnabledAndStart()
@@ -136,7 +138,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateTopStatus() {
         val peers = MeshService.connectedPeers.size
         val relayed = MeshService.relayedMessagesCount
-        val meshStats = if (peers > 0 || relayed > 0) " | متصل: $peers | مُمرّر: $relayed" else ""
+        val meshStats = if (peers > 0 || relayed > 0) " | متصل: $peers \vert{} مُمرّر: $relayed" else ""
         binding.tvStatus.text = "الحالة: ${MeshService.statusText}$meshStats"
     }
 
@@ -321,6 +323,7 @@ class MainActivity : AppCompatActivity() {
     private fun allPermissions(): Array<String> {
         val list = btPermissions().toMutableList()
         if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+        list.add(Manifest.permission.RECORD_AUDIO)
         return list.toTypedArray()
     }
 
@@ -366,9 +369,3 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(discoveryReceiver) } catch (_: Exception) {}
     }
 }
-    private fun allPermissions(): Array<String> {
-        val list = btPermissions().toMutableList()
-        if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
-        list.add(Manifest.permission.RECORD_AUDIO)
-        return list.toTypedArray()
-    }
