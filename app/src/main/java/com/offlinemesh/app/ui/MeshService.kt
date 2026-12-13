@@ -252,19 +252,6 @@ class MeshService : Service() {
             nm.createNotificationChannel(NotificationChannel(CHANNEL_MSG, "الرسائل والصور الواردة", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
         }
     }
-
-    private fun hasBtPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        } else true
-    }
-
-    private fun startServerIfNeeded() {
-        if (hasBtPermission() && acceptThread == null) {
-            acceptThread = AcceptThread().also { it.start() }
-        }
-    }
-
     @SuppressLint("MissingPermission")
     private fun connectToAddress(address: String, silent: Boolean) {
         if (!hasBtPermission() || bluetoothAdapter?.isEnabled != true) return
@@ -439,8 +426,7 @@ class MeshService : Service() {
         private fun receiveFile(name: String, size: Long) {
             updateStatus("جارٍ استقبال: $name...")
             try {
-                
-                   val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
+                val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
                 val isImg = isImageName(name) || mime.startsWith("image/")
                 var savedUri: Uri? = null
                 var savedFile: File? = null
@@ -538,3 +524,16 @@ class MeshService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
+
+    private fun hasBtPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else true
+    }
+
+    private fun startServerIfNeeded() {
+        if (hasBtPermission() && acceptThread == null) {
+            acceptThread = AcceptThread().also { it.start() }
+        }
+    }
