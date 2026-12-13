@@ -1,5 +1,6 @@
 package com.offlinemesh.app.ui
 
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -11,6 +12,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -29,15 +31,13 @@ class ChatActivity : AppCompatActivity() {
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
-            if (MeshService.connectedAddress != peerAddress) {
-                Toast.makeText(this, "اضغط على زر (اتصال) بالأعلى أولاً", Toast.LENGTH_SHORT).show()
-            } else {
-                val i = Intent(this, MeshService::class.java).apply {
-                    action = MeshService.ACTION_SEND_FILE
-                    putExtra(MeshService.EXTRA_URI, uri.toString())
-                }
-                startService(i)
+            val i = Intent(this, MeshService::class.java).apply {
+                action = MeshService.ACTION_QUEUE_FILE
+                putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
+                putExtra(MeshService.EXTRA_NAME, peerName)
+                putExtra(MeshService.EXTRA_URI, uri.toString())
             }
+            startService(i)
         }
     }
 
@@ -75,7 +75,6 @@ class ChatActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#ECE5DD"))
         }
 
-        // Top WhatsApp Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -119,7 +118,7 @@ class ChatActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         }
         tvSubtitle = TextView(this).apply {
-            text = "غير متصل"
+            text = "في انتظار الاتصال"
             textSize = 12f
             setTextColor(Color.parseColor("#D0ECE8"))
         }
@@ -153,7 +152,6 @@ class ChatActivity : AppCompatActivity() {
         topBar.addView(btnConnToggle)
         root.addView(topBar)
 
-        // Messages ScrollView
         scrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -164,7 +162,6 @@ class ChatActivity : AppCompatActivity() {
         scrollView.addView(messagesBox)
         root.addView(scrollView)
 
-        // Bottom Input Bar
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -212,13 +209,11 @@ class ChatActivity : AppCompatActivity() {
             setOnClickListener {
                 val txt = etMsg.text.toString().trim()
                 if (txt.isEmpty()) return@setOnClickListener
-                if (MeshService.connectedAddress != peerAddress) {
-                    Toast.makeText(this@ChatActivity, "اضغط على (اتصال) بالأعلى أولاً", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
                 etMsg.setText("")
                 startService(Intent(this@ChatActivity, MeshService::class.java).apply {
-                    action = MeshService.ACTION_SEND_TEXT
+                    action = MeshService.ACTION_QUEUE_TEXT
+                    putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
+                    putExtra(MeshService.EXTRA_NAME, peerName)
                     putExtra(MeshService.EXTRA_TEXT, txt)
                 })
             }
@@ -231,7 +226,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateHeaderState() {
         val isConnected = MeshService.connectedAddress == peerAddress
-        tvSubtitle.text = if (isConnected) "متصل الآن 🟢" else MeshService.statusText
+        tvSubtitle.text = if (isConnected) "متصل الآن 🟢" else "غير متصل (الإرسال التلقائي مفعّل)"
         btnConnToggle.text = if (isConnected) "قطع" else "اتصال"
     }
 
@@ -277,8 +272,9 @@ class ChatActivity : AppCompatActivity() {
             }
             bubble.addView(tvText)
 
+            val tick = if (!m.isMine) "" else if (m.status == "pending") " 🕒" else " ✓"
             val tvTime = TextView(this).apply {
-                text = ChatStore.formatTime(m.timestamp) + if (m.isMine) " ✓" else ""
+                text = ChatStore.formatTime(m.timestamp) + tick
                 textSize = 10f
                 setTextColor(Color.parseColor("#667781"))
                 gravity = Gravity.END
@@ -293,14 +289,27 @@ class ChatActivity : AppCompatActivity() {
 
     private fun openFullImage(uriStr: String?, fallbackPath: String) {
         try {
-            val uri = if (!uriStr.isNullOrBlank()) Uri.parse(uriStr) else Uri.fromFile(File(fallbackPath))
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "image/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (!uriStr.isNullOrBlank() && uriStr.startsWith("content://")) {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uriStr), "image/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(intent)
+                return
             }
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "الصورة محفوظة في Download/OfflineMesh", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) { }
+
+        val filePath = if (!uriStr.isNullOrBlank() && File(uriStr).exists()) uriStr else fallbackPath
+        val bmp = BitmapFactory.decodeFile(filePath) ?: return
+        Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            val iv = ImageView(this@ChatActivity).apply {
+                setImageBitmap(bmp)
+                setBackgroundColor(Color.BLACK)
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                setOnClickListener { dismiss() }
+            }
+            setContentView(iv)
+            show()
         }
     }
 
