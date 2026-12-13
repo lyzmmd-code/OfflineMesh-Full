@@ -82,9 +82,7 @@ class MeshService : Service() {
         var isSpeakerOn: Boolean = false
         var onCallStateChanged: (() -> Unit)? = null
 
-        fun isPeerConnected(address: String): Boolean {
-            return connectedPeers.containsKey(address)
-        }
+        fun isPeerConnected(address: String): Boolean = connectedPeers.containsKey(address)
 
         fun startServiceSafely(context: Context) {
             try {
@@ -96,9 +94,7 @@ class MeshService : Service() {
         }
 
         fun stopServiceSafely(context: Context) {
-            try {
-                context.stopService(Intent(context, MeshService::class.java))
-            } catch (_: Exception) { }
+            try { context.stopService(Intent(context, MeshService::class.java)) } catch (_: Exception) { }
         }
 
         private fun showWakeupNotification(context: Context) {
@@ -140,6 +136,19 @@ class MeshService : Service() {
     private var micThread: Thread? = null
     private var ringtone: Ringtone? = null
 
+    private fun startRingtone() {
+        try {
+            stopRingtone()
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ringtone = RingtoneManager.getRingtone(this, uri)?.apply { play() }
+        } catch (_: Exception) { }
+    }
+
+    private fun stopRingtone() {
+        try { ringtone?.stop() } catch (_: Exception) { }
+        ringtone = null
+    }
+
     private val retryRunnable = object : Runnable {
         override fun run() {
             if (isRunning && bluetoothAdapter?.isEnabled == true) {
@@ -147,9 +156,7 @@ class MeshService : Service() {
                     ChatStore.getAddressesWithPending(this@MeshService).forEach { triggerDelivery(it) }
                 } else {
                     val pendingAddrs = ChatStore.getAddressesWithPending(this@MeshService)
-                    if (pendingAddrs.isNotEmpty()) {
-                        connectToAddress(pendingAddrs.first(), silent = true)
-                    }
+                    if (pendingAddrs.isNotEmpty()) connectToAddress(pendingAddrs.first(), silent = true)
                 }
             }
             mainHandler.postDelayed(this, 8000L)
@@ -232,15 +239,8 @@ class MeshService : Service() {
             }
             ACTION_CALL_ACCEPT -> acceptIncomingCall()
             ACTION_CALL_END -> endCallInternal(sendSignal = true, logMissed = callState == CALL_INCOMING)
-            ACTION_CALL_TOGGLE_MUTE -> {
-                isMuted = !isMuted
-                notifyCallUi()
-            }
-            ACTION_CALL_TOGGLE_SPEAKER -> {
-                isSpeakerOn = !isSpeakerOn
-                applyAudioRouting()
-                notifyCallUi()
-            }
+            ACTION_CALL_TOGGLE_MUTE -> { isMuted = !isMuted; notifyCallUi() }
+            ACTION_CALL_TOGGLE_SPEAKER -> { isSpeakerOn = !isSpeakerOn; applyAudioRouting(); notifyCallUi() }
             ACTION_STOP -> {
                 endCallInternal(sendSignal = false, logMissed = false)
                 disconnectAll()
@@ -287,10 +287,7 @@ class MeshService : Service() {
         val startedAt = callStartTime
 
         if (sendSignal && peerAddr.isNotBlank()) {
-            val thread = connections[peerAddr]
-            if (thread != null) {
-                Thread { thread.sendCallControl(PKT_CALL_END) }.start()
-            }
+            connections[peerAddr]?.let { Thread { it.sendCallControl(PKT_CALL_END) }.start() }
         }
 
         stopVoiceEngine()
@@ -326,19 +323,14 @@ class MeshService : Service() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
 
         val sampleRate = 8000
-        val minRecBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val minPlayBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val recBufSize = maxOf(minRecBuf, 2048)
-        val playBufSize = maxOf(minPlayBuf, 2048)
+        val recBufSize = maxOf(AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 2048)
+        val playBufSize = maxOf(AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 2048)
 
         try {
             applyAudioRouting()
             val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                recBufSize
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize
             )
             if (AcousticEchoCanceler.isAvailable()) {
                 echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
@@ -346,21 +338,9 @@ class MeshService : Service() {
             if (NoiseSuppressor.isAvailable()) {
                 noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
             }
-
             val player = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                 .setBufferSizeInBytes(playBufSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
@@ -380,9 +360,7 @@ class MeshService : Service() {
                     }
                 }
             }.also { it.start() }
-        } catch (_: Exception) {
-            stopVoiceEngine()
-        }
+        } catch (_: Exception) { stopVoiceEngine() }
     }
 
     private fun stopVoiceEngine() {
@@ -411,6 +389,8 @@ class MeshService : Service() {
             am.isSpeakerphoneOn = isSpeakerOn
         } catch (_: Exception) { }
     }
+    // === END PART 1 ===
+
     private fun handleOfflineQueueIntent(intent: Intent) {
         val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return
         val name = intent.getStringExtra(EXTRA_NAME) ?: addr
@@ -575,18 +555,9 @@ class MeshService : Service() {
         if (isRunning) startInForeground("جاهز لاستقبال وتمرير الرسائل")
     }
 
-    private fun updateStatus(msg: String) {
-        statusText = msg
-        notifyUi()
-    }
-
-    private fun notifyUi() {
-        mainHandler.post { onStateChanged?.invoke() }
-    }
-
-    private fun notifyCallUi() {
-        mainHandler.post { onCallStateChanged?.invoke() }
-    }
+    private fun updateStatus(msg: String) { statusText = msg; notifyUi() }
+    private fun notifyUi() { mainHandler.post { onStateChanged?.invoke() } }
+    private fun notifyCallUi() { mainHandler.post { onCallStateChanged?.invoke() } }
 
     private fun routeTextPacket(
         packetId: String, originAddr: String, originName: String,
@@ -751,7 +722,7 @@ class MeshService : Service() {
         }
         fun cancel() { try { sock?.close() } catch (_: IOException) {} }
     }
-
+    // === END PART 2A ===
     private inner class ConnectedThread(
         private val sock: BluetoothSocket,
         private val peerAddress: String,
@@ -817,9 +788,7 @@ class MeshService : Service() {
                         }
                     }
                 } catch (_: IOException) {
-                    if (callPeerAddress == peerAddress) {
-                        endCallInternal(sendSignal = false, logMissed = false)
-                    }
+                    if (callPeerAddress == peerAddress) endCallInternal(sendSignal = false, logMissed = false)
                     connections.remove(peerAddress)
                     connectedPeers.remove(peerAddress)
                     startInForeground("شبكة Mesh نشطة (${connections.size} هواتف متصلة)")
@@ -857,9 +826,7 @@ class MeshService : Service() {
             } else if (ttl > 1) {
                 val forwarded = routeTextPacket(packetId, originAddr, originName, destAddr, destName, ttl - 1, txt, excludeAddr = peerAddress)
                 relayedMessagesCount++
-                if (!forwarded) {
-                    ChatStore.saveRelayText(this@MeshService, packetId, originAddr, originName, destAddr, destName, ttl - 1, txt)
-                }
+                if (!forwarded) ChatStore.saveRelayText(this@MeshService, packetId, originAddr, originName, destAddr, destName, ttl - 1, txt)
                 updateStatus("تم تمرير رسالة من $originName إلى $destName")
             }
         }
@@ -979,32 +946,21 @@ class MeshService : Service() {
         }
 
         fun sendCallControl(pktType: Int) {
-            try {
-                synchronized(outS) { outS.writeInt(pktType); outS.flush() }
-            } catch (_: IOException) { }
+            try { synchronized(outS) { outS.writeInt(pktType); outS.flush() } } catch (_: IOException) { }
         }
 
         fun sendAudioFrame(buf: ByteArray, len: Int): Boolean {
             return try {
-                synchronized(outS) {
-                    outS.writeInt(PKT_AUDIO); outS.writeInt(len); outS.write(buf, 0, len); outS.flush()
-                }
+                synchronized(outS) { outS.writeInt(PKT_AUDIO); outS.writeInt(len); outS.write(buf, 0, len); outS.flush() }
                 true
             } catch (_: IOException) { false }
         }
 
         fun sendHello(observedPeerAddr: String, myName: String) {
-            try {
-                synchronized(outS) {
-                    outS.writeInt(PKT_HELLO); outS.writeUTF(observedPeerAddr); outS.writeUTF(myName); outS.flush()
-                }
-            } catch (_: IOException) { }
+            try { synchronized(outS) { outS.writeInt(PKT_HELLO); outS.writeUTF(observedPeerAddr); outS.writeUTF(myName); outS.flush() } } catch (_: IOException) { }
         }
 
-        fun sendMeshText(
-            packetId: String, originAddr: String, originName: String,
-            destAddr: String, destName: String, ttl: Int, text: String
-        ): Boolean {
+        fun sendMeshText(packetId: String, originAddr: String, originName: String, destAddr: String, destName: String, ttl: Int, text: String): Boolean {
             return try {
                 synchronized(outS) {
                     outS.writeInt(PKT_TEXT); outS.writeUTF(packetId); outS.writeUTF(originAddr); outS.writeUTF(originName)
@@ -1014,10 +970,7 @@ class MeshService : Service() {
             } catch (_: IOException) { false }
         }
 
-        fun sendMeshFile(
-            packetId: String, originAddr: String, originName: String,
-            destAddr: String, destName: String, ttl: Int, fileName: String, bytes: ByteArray
-        ): Boolean {
+        fun sendMeshFile(packetId: String, originAddr: String, originName: String, destAddr: String, destName: String, ttl: Int, fileName: String, bytes: ByteArray): Boolean {
             return try {
                 synchronized(outS) {
                     outS.writeInt(PKT_FILE); outS.writeUTF(packetId); outS.writeUTF(originAddr); outS.writeUTF(originName)
