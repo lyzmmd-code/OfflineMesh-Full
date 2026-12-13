@@ -366,3 +366,9 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(discoveryReceiver) } catch (_: Exception) {}
     }
 }
+    private fun allPermissions(): Array<String> {
+        val list = btPermissions().toMutableList()
+        if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+        list.add(Manifest.permission.RECORD_AUDIO)
+        return list.toTypedArray()
+    }
