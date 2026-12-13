@@ -1,0 +1,309 @@
+package com.offlinemesh.app.ui
+
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import java.io.File
+
+class ChatActivity : AppCompatActivity() {
+
+    private lateinit var peerAddress: String
+    private lateinit var peerName: String
+
+    private lateinit var tvSubtitle: TextView
+    private lateinit var btnConnToggle: TextView
+    private lateinit var messagesBox: LinearLayout
+    private lateinit var scrollView: ScrollView
+    private lateinit var etMsg: EditText
+
+    private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            if (MeshService.connectedAddress != peerAddress) {
+                Toast.makeText(this, "اضغط على زر (اتصال) بالأعلى أولاً", Toast.LENGTH_SHORT).show()
+            } else {
+                val i = Intent(this, MeshService::class.java).apply {
+                    action = MeshService.ACTION_SEND_FILE
+                    putExtra(MeshService.EXTRA_URI, uri.toString())
+                }
+                startService(i)
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        peerAddress = intent.getStringExtra(MeshService.EXTRA_ADDRESS) ?: ""
+        peerName = intent.getStringExtra(MeshService.EXTRA_NAME) ?: peerAddress
+
+        buildWhatsappUi()
+        renderMessages()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MeshService.activeChatAddress = peerAddress
+        ChatStore.markAsRead(this, peerAddress)
+        MeshService.onStateChanged = {
+            ChatStore.markAsRead(this, peerAddress)
+            updateHeaderState()
+            renderMessages()
+        }
+        updateHeaderState()
+        renderMessages()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (MeshService.activeChatAddress == peerAddress) MeshService.activeChatAddress = null
+        MeshService.onStateChanged = null
+    }
+
+    private fun buildWhatsappUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#ECE5DD"))
+        }
+
+        // Top WhatsApp Bar
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#075E54"))
+            setPadding(dp(10), dp(10), dp(12), dp(10))
+        }
+
+        val btnBack = TextView(this).apply {
+            text = "←"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            setPadding(dp(6), dp(4), dp(12), dp(4))
+            setOnClickListener { finish() }
+        }
+        topBar.addView(btnBack)
+
+        val avatar = TextView(this).apply {
+            text = peerName.take(1).uppercase()
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#075E54"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#DCF8C6"))
+            }
+        }
+        topBar.addView(avatar)
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+            }
+        }
+        val tvName = TextView(this).apply {
+            text = peerName
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        tvSubtitle = TextView(this).apply {
+            text = "غير متصل"
+            textSize = 12f
+            setTextColor(Color.parseColor("#D0ECE8"))
+        }
+        titleCol.addView(tvName)
+        titleCol.addView(tvSubtitle)
+        topBar.addView(titleCol)
+
+        btnConnToggle = TextView(this).apply {
+            text = "اتصال"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#128C7E"))
+            }
+            setOnClickListener {
+                if (MeshService.connectedAddress == peerAddress) {
+                    startService(Intent(this@ChatActivity, MeshService::class.java).apply {
+                        action = MeshService.ACTION_DISCONNECT
+                    })
+                } else {
+                    startService(Intent(this@ChatActivity, MeshService::class.java).apply {
+                        action = MeshService.ACTION_CONNECT
+                        putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
+                    })
+                }
+            }
+        }
+        topBar.addView(btnConnToggle)
+        root.addView(topBar)
+
+        // Messages ScrollView
+        scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        messagesBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scrollView.addView(messagesBox)
+        root.addView(scrollView)
+
+        // Bottom Input Bar
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            setBackgroundColor(Color.parseColor("#F0F0F0"))
+        }
+
+        val btnAttach = TextView(this).apply {
+            text = "📎"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            setOnClickListener { filePicker.launch("*/*") }
+        }
+        bottomBar.addView(btnAttach)
+
+        etMsg = EditText(this).apply {
+            hint = "اكتب رسالة..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 4
+            textSize = 15f
+            setTextColor(Color.BLACK)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(Color.WHITE)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(6)
+            }
+        }
+        bottomBar.addView(etMsg)
+
+        val btnSend = TextView(this).apply {
+            text = "➤"
+            textSize = 19f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#00897B"))
+            }
+            setOnClickListener {
+                val txt = etMsg.text.toString().trim()
+                if (txt.isEmpty()) return@setOnClickListener
+                if (MeshService.connectedAddress != peerAddress) {
+                    Toast.makeText(this@ChatActivity, "اضغط على (اتصال) بالأعلى أولاً", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                etMsg.setText("")
+                startService(Intent(this@ChatActivity, MeshService::class.java).apply {
+                    action = MeshService.ACTION_SEND_TEXT
+                    putExtra(MeshService.EXTRA_TEXT, txt)
+                })
+            }
+        }
+        bottomBar.addView(btnSend)
+        root.addView(bottomBar)
+
+        setContentView(root)
+    }
+
+    private fun updateHeaderState() {
+        val isConnected = MeshService.connectedAddress == peerAddress
+        tvSubtitle.text = if (isConnected) "متصل الآن 🟢" else MeshService.statusText
+        btnConnToggle.text = if (isConnected) "قطع" else "اتصال"
+    }
+
+    private fun renderMessages() {
+        val list = ChatStore.getMessages(this, peerAddress)
+        messagesBox.removeAllViews()
+
+        for (m in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = if (m.isMine) Gravity.END else Gravity.START
+                setPadding(0, dp(3), 0, dp(3))
+            }
+
+            val bubble = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(8), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor(if (m.isMine) "#DCF8C6" else "#FFFFFF"))
+                }
+            }
+
+            if (m.isImage && m.thumbPath != null && File(m.thumbPath).exists()) {
+                val bmp = BitmapFactory.decodeFile(m.thumbPath)
+                if (bmp != null) {
+                    val iv = ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = LinearLayout.LayoutParams(dp(210), dp(210)).apply {
+                            bottomMargin = dp(4)
+                        }
+                        setOnClickListener { openFullImage(m.fullUri, m.thumbPath) }
+                    }
+                    bubble.addView(iv)
+                }
+            }
+
+            val tvText = TextView(this).apply {
+                text = m.text
+                textSize = 15f
+                setTextColor(Color.parseColor("#111111"))
+            }
+            bubble.addView(tvText)
+
+            val tvTime = TextView(this).apply {
+                text = ChatStore.formatTime(m.timestamp) + if (m.isMine) " ✓" else ""
+                textSize = 10f
+                setTextColor(Color.parseColor("#667781"))
+                gravity = Gravity.END
+            }
+            bubble.addView(tvTime)
+
+            row.addView(bubble)
+            messagesBox.addView(row)
+        }
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun openFullImage(uriStr: String?, fallbackPath: String) {
+        try {
+            val uri = if (!uriStr.isNullOrBlank()) Uri.parse(uriStr) else Uri.fromFile(File(fallbackPath))
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "image/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "الصورة محفوظة في Download/OfflineMesh", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+}
