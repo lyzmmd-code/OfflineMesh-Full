@@ -6,14 +6,17 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
     val isMine: Boolean,
     val text: String,
     val thumbPath: String?,
     val fullUri: String?,
     val isImage: Boolean,
-    val timestamp: Long
+    val timestamp: Long,
+    val status: String = "sent" // "pending" or "sent"
 )
 
 data class ChatThreadSummary(
@@ -61,12 +64,14 @@ object ChatStore {
         val arr = JSONArray(prefs.getString(msgKey, "[]") ?: "[]")
 
         val msgJson = JSONObject().apply {
+            put("id", msg.id)
             put("isMine", msg.isMine)
             put("text", msg.text)
             put("thumbPath", msg.thumbPath ?: "")
             put("fullUri", msg.fullUri ?: "")
             put("isImage", msg.isImage)
             put("timestamp", msg.timestamp)
+            put("status", msg.status)
         }
         arr.put(msgJson)
 
@@ -78,9 +83,10 @@ object ChatStore {
         val oldUnread = existing?.optInt("unreadCount", 0) ?: 0
         val newUnread = if (markUnread) oldUnread + 1 else oldUnread
 
+        val preview = if (msg.isMine && msg.status == "pending") "🕒 ${msg.text}" else msg.text
         val summaryJson = JSONObject().apply {
             put("name", finalName)
-            put("lastMessage", msg.text)
+            put("lastMessage", preview)
             put("lastTimestamp", msg.timestamp)
             put("unreadCount", newUnread)
         }
@@ -99,18 +105,68 @@ object ChatStore {
         val list = mutableListOf<ChatMessage>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
+            val ts = o.optLong("timestamp", System.currentTimeMillis())
             list.add(
                 ChatMessage(
+                    id = o.optString("id", "${i}_$ts"),
                     isMine = o.optBoolean("isMine", false),
                     text = o.optString("text", ""),
                     thumbPath = o.optString("thumbPath", "").ifEmpty { null },
                     fullUri = o.optString("fullUri", "").ifEmpty { null },
                     isImage = o.optBoolean("isImage", false),
-                    timestamp = o.optLong("timestamp", System.currentTimeMillis())
+                    timestamp = ts,
+                    status = o.optString("status", "sent")
                 )
             )
         }
         return list
+    }
+
+    @Synchronized
+    fun getPendingMessages(context: Context, address: String): List<ChatMessage> {
+        return getMessages(context, address).filter { it.isMine && it.status == "pending" }
+    }
+
+    @Synchronized
+    fun getAddressesWithPending(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val result = mutableListOf<String>()
+        val keys = indexObj.keys()
+        while (keys.hasNext()) {
+            val addr = keys.next()
+            if (getPendingMessages(context, addr).isNotEmpty()) {
+                result.add(addr)
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun markMessageSent(context: Context, address: String, messageId: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val msgKey = "msgs_$address"
+        val arr = JSONArray(prefs.getString(msgKey, "[]") ?: "[]")
+        var lastText = ""
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("id") == messageId) {
+                o.put("status", "sent")
+            }
+            if (i == arr.length() - 1) {
+                lastText = o.optString("text", "")
+            }
+        }
+        val indexObj = JSONObject(prefs.getString(KEY_CHATS_INDEX, "{}") ?: "{}")
+        val existing = indexObj.optJSONObject(address)
+        if (existing != null && lastText.isNotBlank()) {
+            existing.put("lastMessage", lastText)
+            indexObj.put(address, existing)
+        }
+        prefs.edit()
+            .putString(msgKey, arr.toString())
+            .putString(KEY_CHATS_INDEX, indexObj.toString())
+            .apply()
     }
 
     @Synchronized
