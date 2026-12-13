@@ -1,7 +1,9 @@
 package com.offlinemesh.app.ui
 
+import android.Manifest
 import android.app.Dialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,6 +18,7 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import java.io.File
 
 class ChatActivity : AppCompatActivity() {
@@ -39,6 +42,13 @@ class ChatActivity : AppCompatActivity() {
             }
             startService(i)
         }
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) initiateVoiceCall()
+        else Toast.makeText(this, "يرجى منح إذن الميكروفون لإجراء مكالمة", Toast.LENGTH_LONG).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +79,19 @@ class ChatActivity : AppCompatActivity() {
         MeshService.onStateChanged = null
     }
 
+    private fun initiateVoiceCall() {
+        if (!MeshService.isPeerConnected(peerAddress)) {
+            Toast.makeText(this, "اضغط (اتصال) أولاً حتى يصبح متصلاً مباشرة 🟢", Toast.LENGTH_LONG).show()
+            return
+        }
+        startService(Intent(this, MeshService::class.java).apply {
+            action = MeshService.ACTION_CALL_START
+            putExtra(MeshService.EXTRA_ADDRESS, peerAddress)
+            putExtra(MeshService.EXTRA_NAME, peerName)
+        })
+        startActivity(Intent(this, CallActivity::class.java))
+    }
+
     private fun buildWhatsappUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -86,7 +109,7 @@ class ChatActivity : AppCompatActivity() {
             text = "←"
             textSize = 22f
             setTextColor(Color.WHITE)
-            setPadding(dp(6), dp(4), dp(12), dp(4))
+            setPadding(dp(6), dp(4), dp(10), dp(4))
             setOnClickListener { finish() }
         }
         topBar.addView(btnBack)
@@ -97,7 +120,7 @@ class ChatActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#075E54"))
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#DCF8C6"))
@@ -108,23 +131,46 @@ class ChatActivity : AppCompatActivity() {
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(10)
+                marginStart = dp(8)
             }
         }
         val tvName = TextView(this).apply {
             text = peerName
-            textSize = 16f
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
+            maxLines = 1
         }
         tvSubtitle = TextView(this).apply {
             text = "في انتظار الاتصال"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.parseColor("#D0ECE8"))
+            maxLines = 1
         }
         titleCol.addView(tvName)
         titleCol.addView(tvSubtitle)
         topBar.addView(titleCol)
+
+        val btnCall = TextView(this).apply {
+            text = "📞"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                marginEnd = dp(6)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#128C7E"))
+            }
+            setOnClickListener {
+                if (ContextCompat.checkSelfPermission(this@ChatActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    initiateVoiceCall()
+                } else {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+        topBar.addView(btnCall)
 
         btnConnToggle = TextView(this).apply {
             text = "اتصال"
@@ -230,8 +276,8 @@ class ChatActivity : AppCompatActivity() {
         val direct = MeshService.isPeerConnected(peerAddress)
         tvSubtitle.text = when {
             direct -> "متصل مباشرة 🟢"
-            count > 0 -> "متاح للتمرير عبر $count هواتف وسيطة 🔗"
-            else -> "غير متصل (الإرسال التلقائي مفعّل)"
+            count > 0 -> "متاح للتمرير عبر $count هواتف 🔗"
+            else -> "غير متصل"
         }
         btnConnToggle.text = if (direct) "قطع" else "اتصال"
     }
