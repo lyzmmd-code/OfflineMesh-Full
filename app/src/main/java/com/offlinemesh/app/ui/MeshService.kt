@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import java.io.*
 import java.net.URLConnection
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class MeshService : Service() {
 
@@ -34,17 +35,28 @@ class MeshService : Service() {
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_URI = "extra_uri"
 
+        private const val PKT_HELLO = 0
+        private const val PKT_TEXT = 1
+        private const val PKT_FILE = 2
+        private const val PKT_ACK = 3
+        private const val PKT_PEERS = 4
+        private const val DEFAULT_TTL = 5
+
         private const val CHANNEL_BG = "mesh_bg_service"
         private const val CHANNEL_MSG = "mesh_new_messages"
         private const val BG_NOTIF_ID = 1001
         private const val WAKE_NOTIF_ID = 1002
 
         var isRunning = false
-        var connectedAddress: String? = null
-        var connectedName: String? = null
-        var statusText: String = "جاهز لاستقبال الرسائل في الخلفية"
+        val connectedPeers = ConcurrentHashMap<String, String>()
+        var relayedMessagesCount = 0
+        var statusText: String = "جاهز لاستقبال وتمرير الرسائل"
         var activeChatAddress: String? = null
         var onStateChanged: (() -> Unit)? = null
+
+        fun isPeerConnected(address: String): Boolean {
+            return connectedPeers.containsKey(address)
+        }
 
         fun startServiceSafely(context: Context) {
             try {
@@ -77,7 +89,7 @@ class MeshService : Service() {
                 val n = NotificationCompat.Builder(context, CHANNEL_MSG)
                     .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                     .setContentTitle("البلوتوث مفعل")
-                    .setContentText("اضغط لتفعيل استقبال رسائل OfflineMesh في الخلفية")
+                    .setContentText("اضغط لتفعيل شبكة OfflineMesh في الخلفية")
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .build()
@@ -89,16 +101,20 @@ class MeshService : Service() {
     private val appUuid: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var acceptThread: AcceptThread? = null
-    private var connectThread: ConnectThread? = null
-    private var connectedThread: ConnectedThread? = null
+    private val connectingSet = ConcurrentHashMap.newKeySet<String>()
+    private val connections = ConcurrentHashMap<String, ConnectedThread>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val retryRunnable = object : Runnable {
         override fun run() {
-            if (isRunning && bluetoothAdapter?.isEnabled == true && connectedThread == null && connectThread == null) {
-                val pendingAddrs = ChatStore.getAddressesWithPending(this@MeshService)
-                if (pendingAddrs.isNotEmpty()) {
-                    connectToAddress(pendingAddrs.first(), silent = true)
+            if (isRunning && bluetoothAdapter?.isEnabled == true) {
+                if (connections.isNotEmpty()) {
+                    ChatStore.getAddressesWithPending(this@MeshService).forEach { triggerDelivery(it) }
+                } else {
+                    val pendingAddrs = ChatStore.getAddressesWithPending(this@MeshService)
+                    if (pendingAddrs.isNotEmpty()) {
+                        connectToAddress(pendingAddrs.first(), silent = true)
+                    }
                 }
             }
             mainHandler.postDelayed(this, 8000L)
@@ -130,7 +146,7 @@ class MeshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startInForeground("جاهز لاستقبال الرسائل في الخلفية")
+        startInForeground("شبكة Mesh نشطة (${connections.size} هواتف متصلة)")
         if (bluetoothAdapter?.isEnabled != true) {
             if (intent?.action == ACTION_QUEUE_TEXT || intent?.action == ACTION_QUEUE_FILE) {
                 handleOfflineQueueIntent(intent)
@@ -146,8 +162,13 @@ class MeshService : Service() {
                 if (!addr.isNullOrBlank()) connectToAddress(addr, silent = false)
             }
             ACTION_DISCONNECT -> {
-                disconnectAll()
-                updateStatus("تم قطع الاتصال (الاستقبال نشط)")
+                val addr = intent.getStringExtra(EXTRA_ADDRESS)
+                if (addr.isNullOrBlank()) disconnectAll()
+                else {
+                    connections.remove(addr)?.cancel()
+                    connectedPeers.remove(addr)
+                }
+                updateStatus("تم قطع الاتصال")
             }
             ACTION_QUEUE_TEXT -> {
                 val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return START_STICKY
@@ -203,26 +224,53 @@ class MeshService : Service() {
             val thumbPath = if (isImg) saveCachedThumbFromFile(cachedFile) else null
             val label = if (isImg) "📷 صورة: $fileName" else "📎 ملف: $fileName"
             val msg = ChatMessage(
-                isMine = true,
-                text = label,
-                thumbPath = thumbPath,
-                fullUri = cachedFile.absolutePath,
-                isImage = isImg,
-                timestamp = System.currentTimeMillis(),
-                status = "pending"
+                isMine = true, text = label, thumbPath = thumbPath,
+                fullUri = cachedFile.absolutePath, isImage = isImg,
+                timestamp = System.currentTimeMillis(), status = "pending"
             )
             ChatStore.addMessage(this, addr, peerName, msg, markUnread = false)
             notifyUi()
         } catch (_: Exception) { }
     }
 
-    private fun triggerDelivery(addr: String) {
-        val active = connectedThread
-        if (connectedAddress == addr && active != null) {
-            Thread { active.flushPendingQueue() }.start()
-        } else {
-            connectToAddress(addr, silent = true)
+    private fun triggerDelivery(destAddr: String) {
+        if (connections.isEmpty()) {
+            connectToAddress(destAddr, silent = true)
+            return
         }
+        Thread {
+            val pending = ChatStore.getPendingMessages(this, destAddr)
+            val myAddr = ChatStore.getMyAddress(this)
+            val myName = getMyDeviceName()
+            val destName = ChatStore.getAllChats(this).find { it.address == destAddr }?.name ?: destAddr
+
+            for (m in pending) {
+                ChatStore.hasSeenPacket(this, m.id)
+                val sentAny = if (m.fullUri != null) {
+                    val f = File(m.fullUri)
+                    if (!f.exists()) {
+                        ChatStore.markMessageStatus(this, destAddr, m.id, "sent")
+                        continue
+                    }
+                    val cleanName = f.name.substringAfter("_", f.name)
+                    val bytes = f.readBytes()
+                    routeFilePacket(m.id, myAddr, myName, destAddr, destName, DEFAULT_TTL, cleanName, bytes, excludeAddr = null)
+                } else {
+                    routeTextPacket(m.id, myAddr, myName, destAddr, destName, DEFAULT_TTL, m.text, excludeAddr = null)
+                }
+                if (sentAny) {
+                    ChatStore.markMessageStatus(this, destAddr, m.id, "sent")
+                    notifyUi()
+                }
+            }
+        }.start()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getMyDeviceName(): String {
+        return try {
+            if (hasBtPermission()) bluetoothAdapter?.name ?: Build.MODEL else Build.MODEL
+        } catch (_: Exception) { Build.MODEL }
     }
 
     private fun startInForeground(contentText: String) {
@@ -264,42 +312,51 @@ class MeshService : Service() {
             acceptThread = AcceptThread().also { it.start() }
         }
     }
+
     @SuppressLint("MissingPermission")
     private fun connectToAddress(address: String, silent: Boolean) {
         if (!hasBtPermission() || bluetoothAdapter?.isEnabled != true) return
+        if (connections.containsKey(address) || connectingSet.contains(address)) return
         val device = try { bluetoothAdapter?.getRemoteDevice(address) } catch (_: Exception) { null } ?: return
         bluetoothAdapter?.cancelDiscovery()
-        connectThread?.cancel()
-        connectedThread?.cancel()
         val label = device.name ?: address
-        ChatStore.ensureContact(this, address, label)
+        ChatStore.ensureContact(this, address, label, 1)
         if (!silent) updateStatus("جارٍ الاتصال بـ $label...")
-        connectThread = ConnectThread(device, silent).also { it.start() }
+        connectingSet.add(address)
+        ConnectThread(device, silent).start()
     }
 
     @SuppressLint("MissingPermission")
     private fun manageSocket(s: BluetoothSocket) {
-        connectedThread?.cancel()
-        connectThread = null
-        val addr = s.remoteDevice?.address ?: "unknown"
+        val addr = s.remoteDevice?.address ?: return
         val name = s.remoteDevice?.name ?: addr
-        connectedAddress = addr
-        connectedName = name
-        ChatStore.ensureContact(this, addr, name)
+        connectingSet.remove(addr)
+        connections.remove(addr)?.cancel()
+
+        connectedPeers[addr] = name
+        ChatStore.ensureContact(this, addr, name, 1)
+
         val ct = ConnectedThread(s, addr, name)
-        connectedThread = ct
+        connections[addr] = ct
         ct.start()
-        startInForeground("متصل الآن مع: $name")
-        updateStatus("متصل بنجاح مع: $name")
-        Thread { ct.flushPendingQueue() }.start()
+
+        startInForeground("شبكة Mesh نشطة (${connections.size} هواتف متصلة)")
+        updateStatus("متصل مع $name")
+
+        Thread {
+            ct.sendHello(addr, getMyDeviceName())
+            broadcastKnownPeers()
+            flushStoredRelaysFor(addr)
+            ChatStore.getAddressesWithPending(this).forEach { triggerDelivery(it) }
+        }.start()
     }
 
     private fun disconnectAll() {
-        connectThread?.cancel(); connectThread = null
-        connectedThread?.cancel(); connectedThread = null
-        connectedAddress = null
-        connectedName = null
-        if (isRunning) startInForeground("جاهز لاستقبال الرسائل في الخلفية")
+        connectingSet.clear()
+        connections.values.forEach { it.cancel() }
+        connections.clear()
+        connectedPeers.clear()
+        if (isRunning) startInForeground("جاهز لاستقبال وتمرير الرسائل")
     }
 
     private fun updateStatus(msg: String) {
@@ -311,28 +368,117 @@ class MeshService : Service() {
         mainHandler.post { onStateChanged?.invoke() }
     }
 
-    private fun showMessageNotification(senderAddress: String, senderName: String, body: String) {
-        if (activeChatAddress == senderAddress) return
+    private fun routeTextPacket(
+        packetId: String, originAddr: String, originName: String,
+        destAddr: String, destName: String, ttl: Int, text: String, excludeAddr: String?
+    ): Boolean {
+        if (ttl <= 0 || connections.isEmpty()) return false
+        val directTarget = connections[destAddr]
+        if (directTarget != null && destAddr != excludeAddr) {
+            return directTarget.sendMeshText(packetId, originAddr, originName, destAddr, destName, ttl, text)
+        }
+        var sent = false
+        for ((peerAddr, thread) in connections) {
+            if (peerAddr == excludeAddr) continue
+            if (thread.sendMeshText(packetId, originAddr, originName, destAddr, destName, ttl, text)) {
+                sent = true
+            }
+        }
+        return sent
+    }
+
+    private fun routeFilePacket(
+        packetId: String, originAddr: String, originName: String,
+        destAddr: String, destName: String, ttl: Int, fileName: String, bytes: ByteArray, excludeAddr: String?
+    ): Boolean {
+        if (ttl <= 0 || connections.isEmpty()) return false
+        val directTarget = connections[destAddr]
+        if (directTarget != null && destAddr != excludeAddr) {
+            return directTarget.sendMeshFile(packetId, originAddr, originName, destAddr, destName, ttl, fileName, bytes)
+        }
+        var sent = false
+        for ((peerAddr, thread) in connections) {
+            if (peerAddr == excludeAddr) continue
+            if (thread.sendMeshFile(packetId, originAddr, originName, destAddr, destName, ttl, fileName, bytes)) {
+                sent = true
+            }
+        }
+        return sent
+    }
+
+    private fun routeAckPacket(
+        ackId: String, originalMsgId: String, originAddr: String, destAddr: String, ttl: Int, excludeAddr: String?
+    ) {
+        if (ttl <= 0 || connections.isEmpty()) return
+        val directTarget = connections[destAddr]
+        if (directTarget != null && destAddr != excludeAddr) {
+            directTarget.sendMeshAck(ackId, originalMsgId, originAddr, destAddr, ttl)
+            return
+        }
+        for ((peerAddr, thread) in connections) {
+            if (peerAddr == excludeAddr) continue
+            thread.sendMeshAck(ackId, originalMsgId, originAddr, destAddr, ttl)
+        }
+    }
+
+    private fun broadcastKnownPeers() {
+        val known = ChatStore.getAllChats(this)
+            .map { Triple(it.address, it.name, it.hops) }
+        if (known.isEmpty()) return
+        for ((_, thread) in connections) {
+            thread.sendPeerList(DEFAULT_TTL, known)
+        }
+    }
+
+    private fun flushStoredRelaysFor(targetAddr: String) {
+        val thread = connections[targetAddr] ?: return
+        val items = ChatStore.getRelayItemsFor(this, targetAddr)
+        for (o in items) {
+            val pid = o.optString("packetId")
+            val ok = if (o.optString("type") == "file") {
+                val f = File(o.optString("cachedPath"))
+                if (f.exists()) {
+                    val sent = thread.sendMeshFile(
+                        pid, o.optString("originAddr"), o.optString("originName"),
+                        targetAddr, o.optString("destName"), o.optInt("ttl", 2),
+                        o.optString("fileName"), f.readBytes()
+                    )
+                    if (sent) f.delete()
+                    sent
+                } else true
+            } else {
+                thread.sendMeshText(
+                    pid, o.optString("originAddr"), o.optString("originName"),
+                    targetAddr, o.optString("destName"), o.optInt("ttl", 2),
+                    o.optString("text")
+                )
+            }
+            if (ok) ChatStore.removeRelayItem(this, pid)
+        }
+    }
+
+    private fun showMessageNotification(chatAddr: String, title: String, body: String) {
+        if (activeChatAddress == chatAddr) return
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
 
         val chatIntent = Intent(this, ChatActivity::class.java).apply {
-            putExtra(EXTRA_ADDRESS, senderAddress)
-            putExtra(EXTRA_NAME, senderName)
+            putExtra(EXTRA_ADDRESS, chatAddr)
+            putExtra(EXTRA_NAME, title)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(this, senderAddress.hashCode(), chatIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val pi = PendingIntent.getActivity(this, chatAddr.hashCode(), chatIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notif = NotificationCompat.Builder(this, CHANNEL_MSG)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
-            .setContentTitle(senderName)
+            .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        getSystemService(NotificationManager::class.java).notify(senderAddress.hashCode(), notif)
+        getSystemService(NotificationManager::class.java).notify(chatAddr.hashCode(), notif)
     }
 
     @SuppressLint("MissingPermission")
@@ -352,16 +498,16 @@ class MeshService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private inner class ConnectThread(d: BluetoothDevice, private val silent: Boolean) : Thread() {
+    private inner class ConnectThread(private val d: BluetoothDevice, private val silent: Boolean) : Thread() {
         private val sock: BluetoothSocket? = try { d.createRfcommSocketToServiceRecord(appUuid) } catch (_: IOException) { null }
         override fun run() {
-            val s = sock ?: return
+            val s = sock ?: run { connectingSet.remove(d.address); return }
             try {
                 s.connect()
                 manageSocket(s)
             } catch (_: IOException) {
-                connectThread = null
-                if (!silent) updateStatus("الطرف الآخر غير متصل — الرسائل محفوظة وستُرسل تلقائياً")
+                connectingSet.remove(d.address)
+                if (!silent) updateStatus("تعذر الاتصال المباشر — سيتم التمرير عبر الشبكة")
                 try { s.close() } catch (_: IOException) {}
             }
         }
@@ -371,7 +517,7 @@ class MeshService : Service() {
     private inner class ConnectedThread(
         private val sock: BluetoothSocket,
         private val peerAddress: String,
-        private val peerName: String
+        private var peerName: String
     ) : Thread() {
         private val inS = DataInputStream(BufferedInputStream(sock.inputStream))
         private val outS = DataOutputStream(BufferedOutputStream(sock.outputStream))
@@ -380,63 +526,105 @@ class MeshService : Service() {
             while (!isInterrupted) {
                 try {
                     when (inS.readInt()) {
-                        1 -> {
-                            val txt = inS.readUTF()
-                            val unread = activeChatAddress != peerAddress
-                            ChatStore.addMessage(
-                                this@MeshService, peerAddress, peerName,
-                                ChatMessage(isMine = false, text = txt, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "sent"),
-                                markUnread = unread
-                            )
-                            showMessageNotification(peerAddress, peerName, txt)
+                        PKT_HELLO -> {
+                            val myObserved = inS.readUTF()
+                            val remoteName = inS.readUTF()
+                            ChatStore.saveMyAddress(this@MeshService, myObserved)
+                            if (remoteName.isNotBlank()) {
+                                peerName = remoteName
+                                connectedPeers[peerAddress] = remoteName
+                                ChatStore.ensureContact(this@MeshService, peerAddress, remoteName, 1)
+                            }
                             notifyUi()
                         }
-                        2 -> receiveFile(inS.readUTF(), inS.readLong())
+                        PKT_TEXT -> handleIncomingText()
+                        PKT_FILE -> handleIncomingFile()
+                        PKT_ACK -> handleIncomingAck()
+                        PKT_PEERS -> handleIncomingPeers()
                     }
                 } catch (_: IOException) {
-                    if (connectedAddress == peerAddress) {
-                        connectedAddress = null
-                        connectedName = null
-                        connectedThread = null
-                        startInForeground("جاهز لاستقبال الرسائل في الخلفية")
-                        updateStatus("بانتظار اتصال $peerName")
-                    }
+                    connections.remove(peerAddress)
+                    connectedPeers.remove(peerAddress)
+                    startInForeground("شبكة Mesh نشطة (${connections.size} هواتف متصلة)")
+                    updateStatus("انفصل $peerName (المتبقي: ${connections.size})")
                     break
                 }
             }
         }
 
-        @Synchronized
-        fun flushPendingQueue() {
-            val pending = ChatStore.getPendingMessages(this@MeshService, peerAddress)
-            for (m in pending) {
-                try {
-                    if (m.fullUri != null) {
-                        val f = File(m.fullUri)
-                        if (!f.exists()) {
-                            ChatStore.markMessageSent(this@MeshService, peerAddress, m.id)
-                            continue
-                        }
-                        val cleanName = f.name.substringAfter("_", f.name)
-                        val bytes = f.readBytes()
-                        synchronized(outS) {
-                            outS.writeInt(2); outS.writeUTF(cleanName); outS.writeLong(bytes.size.toLong()); outS.write(bytes); outS.flush()
-                        }
-                    } else {
-                        synchronized(outS) {
-                            outS.writeInt(1); outS.writeUTF(m.text); outS.flush()
-                        }
-                    }
-                    ChatStore.markMessageSent(this@MeshService, peerAddress, m.id)
-                    notifyUi()
-                } catch (_: IOException) {
-                    break
+        private fun handleIncomingText() {
+            val packetId = inS.readUTF()
+            val originAddr = inS.readUTF()
+            val originName = inS.readUTF()
+            val destAddr = inS.readUTF()
+            val destName = inS.readUTF()
+            val ttl = inS.readInt()
+            val txt = inS.readUTF()
+
+            if (ChatStore.hasSeenPacket(this@MeshService, packetId)) return
+
+            val myAddr = ChatStore.getMyAddress(this@MeshService)
+            val isForMe = destAddr == myAddr
+
+            if (isForMe) {
+                ChatStore.ensureContact(this@MeshService, originAddr, originName, if (originAddr == peerAddress) 1 else 2)
+                val unread = activeChatAddress != originAddr
+                ChatStore.addMessage(
+                    this@MeshService, originAddr, originName,
+                    ChatMessage(id = packetId, isMine = false, text = txt, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "sent"),
+                    markUnread = unread
+                )
+                showMessageNotification(originAddr, originName, txt)
+                routeAckPacket(UUID.randomUUID().toString(), packetId, myAddr, originAddr, DEFAULT_TTL, excludeAddr = null)
+                notifyUi()
+            } else if (ttl > 1) {
+                val forwarded = routeTextPacket(packetId, originAddr, originName, destAddr, destName, ttl - 1, txt, excludeAddr = peerAddress)
+                relayedMessagesCount++
+                if (!forwarded) {
+                    ChatStore.saveRelayText(this@MeshService, packetId, originAddr, originName, destAddr, destName, ttl - 1, txt)
                 }
+                updateStatus("تم تمرير رسالة من $originName إلى $destName")
             }
         }
 
-        private fun receiveFile(name: String, size: Long) {
-            updateStatus("جارٍ استقبال: $name...")
+        private fun handleIncomingFile() {
+            val packetId = inS.readUTF()
+            val originAddr = inS.readUTF()
+            val originName = inS.readUTF()
+            val destAddr = inS.readUTF()
+            val destName = inS.readUTF()
+            val ttl = inS.readInt()
+            val fileName = inS.readUTF()
+            val size = inS.readLong()
+
+            val bytes = ByteArray(size.toInt())
+            inS.readFully(bytes)
+
+            if (ChatStore.hasSeenPacket(this@MeshService, packetId)) return
+
+            val myAddr = ChatStore.getMyAddress(this@MeshService)
+            val isForMe = destAddr == myAddr
+
+            if (isForMe) {
+                saveReceivedFileLocally(packetId, originAddr, originName, fileName, bytes)
+                routeAckPacket(UUID.randomUUID().toString(), packetId, myAddr, originAddr, DEFAULT_TTL, excludeAddr = null)
+            } else if (ttl > 1) {
+                val forwarded = routeFilePacket(packetId, originAddr, originName, destAddr, destName, ttl - 1, fileName, bytes, excludeAddr = peerAddress)
+                relayedMessagesCount++
+                if (!forwarded) {
+                    val relayDir = File(filesDir, "relay_cache").apply { mkdirs() }
+                    val rf = File(relayDir, "${packetId}_$fileName")
+                    FileOutputStream(rf).use { it.write(bytes) }
+                    ChatStore.saveRelayFile(this@MeshService, packetId, originAddr, originName, destAddr, destName, ttl - 1, fileName, rf.absolutePath)
+                }
+                updateStatus("تم تمرير ملف ($fileName) إلى $destName")
+            }
+        }
+
+        private fun saveReceivedFileLocally(
+            packetId: String, originAddr: String, originName: String,
+            name: String, bytes: ByteArray
+        ) {
             try {
                 val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
                 val isImg = isImageName(name) || mime.startsWith("image/")
@@ -456,45 +644,115 @@ class MeshService : Service() {
                     savedFile = File(dir, name)
                     FileOutputStream(savedFile)
                 }
-
-                val buf = ByteArray(8192); var rem = size
-                out.use { st ->
-                    while (rem > 0L) {
-                        val r = inS.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
-                        if (r == -1) break
-                        st?.write(buf, 0, r); rem -= r
-                    }
-                    st?.flush()
-                }
+                out?.use { it.write(bytes); it.flush() }
 
                 val finalUri = savedUri ?: savedFile?.let { Uri.fromFile(it) }
-                val thumbPath = if (isImg && finalUri != null) saveCachedThumbFromUri(finalUri) else null
+                val thumbPath = if (isImg) saveCachedThumbFromBytes(bytes) else null
                 val label = if (isImg) "📷 صورة: $name" else "📎 ملف: $name"
-                val unread = activeChatAddress != peerAddress
+                val unread = activeChatAddress != originAddr
 
+                ChatStore.ensureContact(this@MeshService, originAddr, originName, if (originAddr == peerAddress) 1 else 2)
                 ChatStore.addMessage(
-                    this@MeshService, peerAddress, peerName,
-                    ChatMessage(isMine = false, text = label, thumbPath = thumbPath, fullUri = finalUri?.toString(), isImage = isImg, timestamp = System.currentTimeMillis(), status = "sent"),
+                    this@MeshService, originAddr, originName,
+                    ChatMessage(id = packetId, isMine = false, text = label, thumbPath = thumbPath, fullUri = finalUri?.toString(), isImage = isImg, timestamp = System.currentTimeMillis(), status = "sent"),
                     markUnread = unread
                 )
-                showMessageNotification(peerAddress, peerName, label)
-                updateStatus("حُفظ في Download/OfflineMesh")
-            } catch (_: Exception) { updateStatus("خطأ في حفظ الملف") }
+                showMessageNotification(originAddr, originName, label)
+                notifyUi()
+            } catch (_: Exception) { }
         }
 
-        private fun saveCachedThumbFromUri(uri: Uri): String? {
+        private fun handleIncomingAck() {
+            val ackId = inS.readUTF()
+            val originalMsgId = inS.readUTF()
+            val originAddr = inS.readUTF()
+            val destAddr = inS.readUTF()
+            val ttl = inS.readInt()
+
+            if (ChatStore.hasSeenPacket(this@MeshService, ackId)) return
+            val myAddr = ChatStore.getMyAddress(this@MeshService)
+            if (destAddr == myAddr) {
+                ChatStore.markMessageStatusByIdGlobal(this@MeshService, originalMsgId, "delivered")
+                notifyUi()
+            } else if (ttl > 1) {
+                routeAckPacket(ackId, originalMsgId, originAddr, destAddr, ttl - 1, excludeAddr = peerAddress)
+            }
+        }
+
+        private fun handleIncomingPeers() {
+            val ttl = inS.readInt()
+            val count = inS.readInt()
+            val myAddr = ChatStore.getMyAddress(this@MeshService)
+            val forwardList = mutableListOf<Triple<String, String, Int>>()
+            for (i in 0 until count) {
+                val pAddr = inS.readUTF()
+                val pName = inS.readUTF()
+                val pHops = inS.readInt()
+                if (pAddr != myAddr && pAddr != "MESH_ALL" && !connections.containsKey(pAddr)) {
+                    ChatStore.ensureContact(this@MeshService, pAddr, pName, pHops + 1)
+                    forwardList.add(Triple(pAddr, pName, pHops + 1))
+                }
+            }
+            notifyUi()
+            if (ttl > 1 && forwardList.isNotEmpty()) {
+                for ((otherAddr, thread) in connections) {
+                    if (otherAddr != peerAddress) thread.sendPeerList(ttl - 1, forwardList)
+                }
+            }
+        }
+
+        fun sendHello(observedPeerAddr: String, myName: String) {
+            try {
+                synchronized(outS) {
+                    outS.writeInt(PKT_HELLO); outS.writeUTF(observedPeerAddr); outS.writeUTF(myName); outS.flush()
+                }
+            } catch (_: IOException) { }
+        }
+
+        fun sendMeshText(
+            packetId: String, originAddr: String, originName: String,
+            destAddr: String, destName: String, ttl: Int, text: String
+        ): Boolean {
             return try {
-                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
-                writeThumbFile(bmp)
-            } catch (_: Exception) { null }
+                synchronized(outS) {
+                    outS.writeInt(PKT_TEXT); outS.writeUTF(packetId); outS.writeUTF(originAddr); outS.writeUTF(originName)
+                    outS.writeUTF(destAddr); outS.writeUTF(destName); outS.writeInt(ttl); outS.writeUTF(text); outS.flush()
+                }
+                true
+            } catch (_: IOException) { false }
         }
 
-        private fun writeThumbFile(bmp: Bitmap): String {
-            val scale = 420f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
-            val f = File(cacheDir, "th_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-            return f.absolutePath
+        fun sendMeshFile(
+            packetId: String, originAddr: String, originName: String,
+            destAddr: String, destName: String, ttl: Int, fileName: String, bytes: ByteArray
+        ): Boolean {
+            return try {
+                synchronized(outS) {
+                    outS.writeInt(PKT_FILE); outS.writeUTF(packetId); outS.writeUTF(originAddr); outS.writeUTF(originName)
+                    outS.writeUTF(destAddr); outS.writeUTF(destName); outS.writeInt(ttl); outS.writeUTF(fileName)
+                    outS.writeLong(bytes.size.toLong()); outS.write(bytes); outS.flush()
+                }
+                true
+            } catch (_: IOException) { false }
+        }
+
+        fun sendMeshAck(ackId: String, originalMsgId: String, originAddr: String, destAddr: String, ttl: Int) {
+            try {
+                synchronized(outS) {
+                    outS.writeInt(PKT_ACK); outS.writeUTF(ackId); outS.writeUTF(originalMsgId)
+                    outS.writeUTF(originAddr); outS.writeUTF(destAddr); outS.writeInt(ttl); outS.flush()
+                }
+            } catch (_: IOException) { }
+        }
+
+        fun sendPeerList(ttl: Int, peers: List<Triple<String, String, Int>>) {
+            try {
+                synchronized(outS) {
+                    outS.writeInt(PKT_PEERS); outS.writeInt(ttl); outS.writeInt(peers.size)
+                    for ((a, n, h) in peers) { outS.writeUTF(a); outS.writeUTF(n); outS.writeInt(h) }
+                    outS.flush()
+                }
+            } catch (_: IOException) { }
         }
 
         fun cancel() { try { sock.close() } catch (_: IOException) {} }
@@ -505,15 +763,26 @@ class MeshService : Service() {
         return l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp") || l.endsWith(".gif")
     }
 
+    private fun saveCachedThumbFromBytes(bytes: ByteArray): String? {
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            writeThumbBitmap(bmp)
+        } catch (_: Exception) { null }
+    }
+
     private fun saveCachedThumbFromFile(file: File): String? {
         return try {
             val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
-            val scale = 420f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
-            val f = File(cacheDir, "th_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-            f.absolutePath
+            writeThumbBitmap(bmp)
         } catch (_: Exception) { null }
+    }
+
+    private fun writeThumbBitmap(bmp: Bitmap): String {
+        val scale = 420f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
+        val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+        val f = File(cacheDir, "th_${System.currentTimeMillis()}.jpg")
+        FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        return f.absolutePath
     }
 
     private fun getFileName(uri: Uri): String {
