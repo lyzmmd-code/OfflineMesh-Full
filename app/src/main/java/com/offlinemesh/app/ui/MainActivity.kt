@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity() {
                     listAdapter.notifyDataSetChanged()
                 }
             } else if (intent.action == BluetoothAdapter.ACTION_DISCOVERY_FINISHED) {
-                binding.tvStatus.text = "الحالة: انتهى الفحص. اضغط على أي جهاز لبدء المحادثة"
+                binding.tvStatus.text = "الحالة: انتهى الفحص. اضغط على أي جهاز لربطه"
             }
         }
     }
@@ -121,16 +121,23 @@ class MainActivity : AppCompatActivity() {
             MeshService.startServiceSafely(this)
         }
         MeshService.onStateChanged = {
-            binding.tvStatus.text = "الحالة: ${MeshService.statusText}"
+            updateTopStatus()
             renderChatsList()
         }
-        binding.tvStatus.text = "الحالة: ${MeshService.statusText}"
+        updateTopStatus()
         renderChatsList()
     }
 
     override fun onPause() {
         super.onPause()
         MeshService.onStateChanged = null
+    }
+
+    private fun updateTopStatus() {
+        val peers = MeshService.connectedPeers.size
+        val relayed = MeshService.relayedMessagesCount
+        val meshStats = if (peers > 0 || relayed > 0) " | متصل: $peers | مُمرّر: $relayed" else ""
+        binding.tvStatus.text = "الحالة: ${MeshService.statusText}$meshStats"
     }
 
     private fun requestBatteryExemptionOnce() {
@@ -191,7 +198,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         for (c in chats) {
-            val isOnline = MeshService.connectedAddress == c.address
+            val isDirectOnline = MeshService.isPeerConnected(c.address)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -213,7 +220,11 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(if (isOnline) "#128C7E" else "#607D8B"))
+                    setColor(Color.parseColor(when {
+                        isDirectOnline -> "#128C7E"
+                        c.hops > 1 -> "#0288D1"
+                        else -> "#607D8B"
+                    }))
                 }
             }
             row.addView(avatar)
@@ -224,9 +235,14 @@ class MainActivity : AppCompatActivity() {
                     marginStart = dp(12)
                 }
             }
+            val badgeText = when {
+                isDirectOnline -> "  🟢"
+                c.hops > 1 -> "  🔗 (${c.hops} قفزات)"
+                else -> ""
+            }
             val tvTitle = TextView(this).apply {
-                text = c.name + if (isOnline) "  🟢" else ""
-                textSize = 16f
+                text = c.name + badgeText
+                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#111111"))
             }
@@ -281,9 +297,9 @@ class MainActivity : AppCompatActivity() {
     private fun openChatWithDevice(device: BluetoothDevice) {
         bluetoothAdapter?.cancelDiscovery()
         val name = device.name ?: device.address
-        ChatStore.ensureContact(this, device.address, name)
+        ChatStore.ensureContact(this, device.address, name, 1)
 
-        if (MeshService.connectedAddress != device.address) {
+        if (!MeshService.isPeerConnected(device.address)) {
             startService(Intent(this, MeshService::class.java).apply {
                 action = MeshService.ACTION_CONNECT
                 putExtra(MeshService.EXTRA_ADDRESS, device.address)
