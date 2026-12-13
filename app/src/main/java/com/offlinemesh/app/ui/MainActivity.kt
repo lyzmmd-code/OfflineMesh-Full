@@ -5,17 +5,29 @@ import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.content.*
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.TypedValue
+import android.view.View
+import android.view.ViewGroup
 import android.widget.ArrayAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.offlinemesh.app.databinding.ActivityMainBinding
 import java.io.*
+import java.net.URLConnection
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -28,6 +40,9 @@ class MainActivity : AppCompatActivity() {
     private var connectThread: ConnectThread? = null
     private var connectedThread: ConnectedThread? = null
     private val appUuid: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
+
+    private lateinit var chatContainer: LinearLayout
+    private var chatScrollView: ScrollView? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -68,10 +83,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        setupChatContainer()
 
         val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = btManager.adapter
@@ -110,6 +127,57 @@ class MainActivity : AppCompatActivity() {
         binding.btnDisconnect.setOnClickListener { disconnectAll(); updateStatus("تم قطع الاتصال") }
         if (hasPermissions() && bluetoothAdapter?.isEnabled == true) startServer()
     }
+
+    private fun setupChatContainer() {
+        val oldTv = binding.tvChatLog
+        val parent = oldTv.parent as? ViewGroup ?: return
+        val index = parent.indexOfChild(oldTv)
+        val lp = oldTv.layoutParams
+
+        chatContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        if (parent is ScrollView) {
+            parent.removeView(oldTv)
+            oldTv.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            chatContainer.addView(oldTv)
+            parent.addView(chatContainer, index, lp)
+            chatScrollView = parent
+        } else {
+            val sv = ScrollView(this).apply {
+                layoutParams = lp
+                background = oldTv.background
+                setPadding(oldTv.paddingLeft, oldTv.paddingTop, oldTv.paddingRight, oldTv.paddingBottom)
+            }
+            oldTv.background = null
+            oldTv.setPadding(0, 0, 0, 0)
+            parent.removeView(oldTv)
+            oldTv.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            chatContainer.addView(oldTv)
+            sv.addView(chatContainer)
+            parent.addView(sv, index)
+            chatScrollView = sv
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private fun scrollToBottom() {
+        chatScrollView?.post { chatScrollView?.fullScroll(View.FOCUS_DOWN) }
+    }
+
     private fun requiredPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
     } else {
@@ -128,6 +196,7 @@ class MainActivity : AppCompatActivity() {
         if (!a.isEnabled) enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
         else startServerAndScan()
     }
+
     @SuppressLint("MissingPermission")
     private fun startServerAndScan() {
         startServer()
@@ -150,6 +219,7 @@ class MainActivity : AppCompatActivity() {
         updateStatus("جارٍ الاتصال بـ ${d.name ?: d.address}...")
         connectThread = ConnectThread(d).also { it.start() }
     }
+
     @SuppressLint("MissingPermission")
     private fun manageSocket(s: BluetoothSocket) {
         connectedThread?.cancel()
@@ -165,7 +235,115 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatus(m: String) = runOnUiThread { binding.tvStatus.text = "الحالة: $m" }
-    private fun appendLog(l: String) = runOnUiThread { binding.tvChatLog.append("$l\n") }
+
+    private fun appendLog(l: String) = runOnUiThread {
+        if (!::chatContainer.isInitialized) {
+            binding.tvChatLog.append("$l\n")
+            return@runOnUiThread
+        }
+        val tv = TextView(this).apply {
+            text = l
+            setTextColor(binding.tvChatLog.currentTextColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, binding.tvChatLog.textSize)
+            gravity = binding.tvChatLog.gravity
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        chatContainer.addView(tv)
+        scrollToBottom()
+    }
+
+    private fun appendImage(caption: String, bitmap: Bitmap?, imageUri: Uri?) = runOnUiThread {
+        if (!::chatContainer.isInitialized) {
+            binding.tvChatLog.append("$caption\n")
+            return@runOnUiThread
+        }
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val label = TextView(this).apply {
+            text = caption
+            setTextColor(binding.tvChatLog.currentTextColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, binding.tvChatLog.textSize)
+            gravity = binding.tvChatLog.gravity
+            setPadding(0, 0, 0, dp(4))
+        }
+        wrapper.addView(label)
+
+        if (bitmap != null) {
+            val iv = ImageView(this).apply {
+                setImageBitmap(bitmap)
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(dp(220), dp(220))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.parseColor("#EEEEEE"))
+                }
+                clipToOutline = true
+                if (imageUri != null) {
+                    setOnClickListener { openImageUri(imageUri) }
+                }
+            }
+            wrapper.addView(iv)
+        }
+
+        chatContainer.addView(wrapper)
+        scrollToBottom()
+    }
+
+    private fun openImageUri(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "image/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "الصورة محفوظة في Download/OfflineMesh", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun isImageName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+               lower.endsWith(".png") || lower.endsWith(".webp") ||
+               lower.endsWith(".gif") || lower.endsWith(".bmp") ||
+               lower.endsWith(".heic")
+    }
+
+    private fun decodeThumbnailFromBytes(bytes: ByteArray, reqSize: Int = 480): Bitmap? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            opts.inSampleSize = calculateInSampleSize(opts, reqSize, reqSize)
+            opts.inJustDecodeBounds = false
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Exception) { null }
+    }
+
+    private fun decodeThumbnailFromUri(uri: Uri, reqSize: Int = 480): Bitmap? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            opts.inSampleSize = calculateInSampleSize(opts, reqSize, reqSize)
+            opts.inJustDecodeBounds = false
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        } catch (_: Exception) { null }
+    }
+
+    private fun calculateInSampleSize(options: BitmapFactory.Options, reqWidth: Int, reqHeight: Int): Int {
+        val (height: Int, width: Int) = options.outHeight to options.outWidth
+        var inSampleSize = 1
+        if (height > reqHeight || width > reqWidth) {
+            val halfHeight = height / 2
+            val halfWidth = width / 2
+            while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize
+    }
 
     @SuppressLint("MissingPermission")
     private inner class AcceptThread : Thread() {
@@ -181,6 +359,7 @@ class MainActivity : AppCompatActivity() {
         }
         fun cancel() { try { srv?.close() } catch (_: IOException) {} }
     }
+
     @SuppressLint("MissingPermission")
     private inner class ConnectThread(d: BluetoothDevice) : Thread() {
         private val sock: BluetoothSocket? = try { d.createRfcommSocketToServiceRecord(appUuid) } catch (_: IOException) { null }
@@ -213,33 +392,47 @@ class MainActivity : AppCompatActivity() {
                 appendLog("أنا: $txt")
             } catch (_: IOException) { updateStatus("تعذّر إرسال الرسالة") }
         }
+
         fun sendFile(uri: Uri) {
             try {
                 val name = getFileName(uri)
+                val mime = contentResolver.getType(uri) ?: ""
                 updateStatus("جارٍ إرسال: $name...")
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
                 synchronized(outS) {
                     outS.writeInt(2); outS.writeUTF(name); outS.writeLong(bytes.size.toLong()); outS.write(bytes); outS.flush()
                 }
                 updateStatus("تم إرسال الملف بنجاح")
-                appendLog("أرسلت ملفاً: $name (${bytes.size / 1024} KB)")
+                if (isImageName(name) || mime.startsWith("image/")) {
+                    val thumb = decodeThumbnailFromBytes(bytes)
+                    appendImage("أرسلت صورة: $name (${bytes.size / 1024} KB)", thumb, uri)
+                } else {
+                    appendLog("أرسلت ملفاً: $name (${bytes.size / 1024} KB)")
+                }
             } catch (_: Exception) { updateStatus("فشل إرسال الملف") }
         }
 
         private fun receiveFile(name: String, size: Long) {
             updateStatus("جارٍ استقبال: $name...")
             try {
+                val mime = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
+                var savedUri: Uri? = null
+                var savedFile: File? = null
+
                 val out = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val v = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
                         put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OfflineMesh")
                     }
-                    contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.let { contentResolver.openOutputStream(it) }
+                    savedUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                    savedUri?.let { contentResolver.openOutputStream(it) }
                 } else {
                     val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "OfflineMesh").apply { mkdirs() }
-                    FileOutputStream(File(dir, name))
+                    savedFile = File(dir, name)
+                    FileOutputStream(savedFile)
                 }
+
                 val buf = ByteArray(8192); var rem = size
                 out.use { st ->
                     while (rem > 0L) {
@@ -250,7 +443,14 @@ class MainActivity : AppCompatActivity() {
                     st?.flush()
                 }
                 updateStatus("حُفظ في Download/OfflineMesh")
-                appendLog("استلمت ملفاً: $name")
+
+                if (isImageName(name)) {
+                    val targetUri = savedUri ?: savedFile?.let { Uri.fromFile(it) }
+                    val thumb = targetUri?.let { decodeThumbnailFromUri(it) }
+                    appendImage("استلمت صورة: $name", thumb, targetUri)
+                } else {
+                    appendLog("استلمت ملفاً: $name")
+                }
             } catch (_: Exception) { updateStatus("خطأ في حفظ الملف") }
         }
 
@@ -258,17 +458,4 @@ class MainActivity : AppCompatActivity() {
             var res = "file_${System.currentTimeMillis()}"
             contentResolver.query(uri, null, null, null, null)?.use { c ->
                 val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx != -1 && c.moveToFirst()) res = c.getString(idx) ?: res
-            }
-            return res
-        }
-
-        fun cancel() { try { sock.close() } catch (_: IOException) {} }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        try { unregisterReceiver(discoveryReceiver) } catch (_: Exception) {}
-        acceptThread?.cancel(); disconnectAll()
-    }
-}
+                if (idx != -1 &&
