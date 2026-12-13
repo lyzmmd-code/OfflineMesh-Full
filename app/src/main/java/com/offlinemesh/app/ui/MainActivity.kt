@@ -138,7 +138,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateTopStatus() {
         val peers = MeshService.connectedPeers.size
         val relayed = MeshService.relayedMessagesCount
-        val meshStats = if (peers > 0 || relayed > 0) " | متصل: $peers \vert{} مُمرّر: $relayed" else ""
+        val meshStats = if (peers > 0 || relayed > 0) " | متصل: $peers ert{} مُمرّر: $relayed" else ""
         binding.tvStatus.text = "الحالة: ${MeshService.statusText}$meshStats"
     }
 
