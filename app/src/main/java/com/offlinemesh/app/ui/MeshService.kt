@@ -9,6 +9,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.*
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
@@ -30,22 +33,39 @@ class MeshService : Service() {
         const val ACTION_QUEUE_TEXT = "com.offlinemesh.ACTION_QUEUE_TEXT"
         const val ACTION_QUEUE_FILE = "com.offlinemesh.ACTION_QUEUE_FILE"
 
+        const val ACTION_CALL_START = "com.offlinemesh.ACTION_CALL_START"
+        const val ACTION_CALL_ACCEPT = "com.offlinemesh.ACTION_CALL_ACCEPT"
+        const val ACTION_CALL_END = "com.offlinemesh.ACTION_CALL_END"
+        const val ACTION_CALL_TOGGLE_MUTE = "com.offlinemesh.ACTION_CALL_TOGGLE_MUTE"
+        const val ACTION_CALL_TOGGLE_SPEAKER = "com.offlinemesh.ACTION_CALL_TOGGLE_SPEAKER"
+
         const val EXTRA_ADDRESS = "extra_address"
         const val EXTRA_NAME = "extra_name"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_URI = "extra_uri"
+
+        const val CALL_IDLE = 0
+        const val CALL_OUTGOING = 1
+        const val CALL_INCOMING = 2
+        const val CALL_ACTIVE = 3
 
         private const val PKT_HELLO = 0
         private const val PKT_TEXT = 1
         private const val PKT_FILE = 2
         private const val PKT_ACK = 3
         private const val PKT_PEERS = 4
+        private const val PKT_CALL_INVITE = 5
+        private const val PKT_CALL_ACCEPT = 6
+        private const val PKT_CALL_END = 7
+        private const val PKT_AUDIO = 8
         private const val DEFAULT_TTL = 5
 
         private const val CHANNEL_BG = "mesh_bg_service"
         private const val CHANNEL_MSG = "mesh_new_messages"
+        private const val CHANNEL_CALL = "mesh_voice_calls"
         private const val BG_NOTIF_ID = 1001
         private const val WAKE_NOTIF_ID = 1002
+        private const val CALL_NOTIF_ID = 1003
 
         var isRunning = false
         val connectedPeers = ConcurrentHashMap<String, String>()
@@ -53,6 +73,14 @@ class MeshService : Service() {
         var statusText: String = "جاهز لاستقبال وتمرير الرسائل"
         var activeChatAddress: String? = null
         var onStateChanged: (() -> Unit)? = null
+
+        var callState: Int = CALL_IDLE
+        var callPeerAddress: String = ""
+        var callPeerName: String = ""
+        var callStartTime: Long = 0L
+        var isMuted: Boolean = false
+        var isSpeakerOn: Boolean = false
+        var onCallStateChanged: (() -> Unit)? = null
 
         fun isPeerConnected(address: String): Boolean {
             return connectedPeers.containsKey(address)
@@ -105,6 +133,13 @@ class MeshService : Service() {
     private val connections = ConcurrentHashMap<String, ConnectedThread>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var micThread: Thread? = null
+    private var ringtone: Ringtone? = null
+
     private val retryRunnable = object : Runnable {
         override fun run() {
             if (isRunning && bluetoothAdapter?.isEnabled == true) {
@@ -126,6 +161,7 @@ class MeshService : Service() {
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                 if (state == BluetoothAdapter.STATE_OFF) {
+                    endCallInternal(sendSignal = false, logMissed = false)
                     disconnectAll()
                     stopSelf()
                 }
@@ -163,6 +199,7 @@ class MeshService : Service() {
             }
             ACTION_DISCONNECT -> {
                 val addr = intent.getStringExtra(EXTRA_ADDRESS)
+                if (addr == callPeerAddress) endCallInternal(sendSignal = true, logMissed = false)
                 if (addr.isNullOrBlank()) disconnectAll()
                 else {
                     connections.remove(addr)?.cancel()
@@ -188,7 +225,24 @@ class MeshService : Service() {
                     triggerDelivery(addr)
                 }.start()
             }
+            ACTION_CALL_START -> {
+                val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return START_STICKY
+                val name = intent.getStringExtra(EXTRA_NAME) ?: addr
+                startOutgoingCall(addr, name)
+            }
+            ACTION_CALL_ACCEPT -> acceptIncomingCall()
+            ACTION_CALL_END -> endCallInternal(sendSignal = true, logMissed = callState == CALL_INCOMING)
+            ACTION_CALL_TOGGLE_MUTE -> {
+                isMuted = !isMuted
+                notifyCallUi()
+            }
+            ACTION_CALL_TOGGLE_SPEAKER -> {
+                isSpeakerOn = !isSpeakerOn
+                applyAudioRouting()
+                notifyCallUi()
+            }
             ACTION_STOP -> {
+                endCallInternal(sendSignal = false, logMissed = false)
                 disconnectAll()
                 stopSelf()
             }
@@ -196,6 +250,167 @@ class MeshService : Service() {
         return START_STICKY
     }
 
+    private fun startOutgoingCall(addr: String, name: String) {
+        val thread = connections[addr] ?: return
+        if (callState != CALL_IDLE) return
+        callState = CALL_OUTGOING
+        callPeerAddress = addr
+        callPeerName = name
+        callStartTime = 0L
+        isMuted = false
+        isSpeakerOn = false
+        Thread { thread.sendCallControl(PKT_CALL_INVITE) }.start()
+        notifyCallUi()
+    }
+
+    private fun acceptIncomingCall() {
+        if (callState != CALL_INCOMING) return
+        stopRingtone()
+        val thread = connections[callPeerAddress]
+        if (thread == null) {
+            endCallInternal(sendSignal = false, logMissed = false)
+            return
+        }
+        callState = CALL_ACTIVE
+        callStartTime = System.currentTimeMillis()
+        Thread { thread.sendCallControl(PKT_CALL_ACCEPT) }.start()
+        startVoiceEngine()
+        notifyCallUi()
+    }
+
+    private fun endCallInternal(sendSignal: Boolean, logMissed: Boolean) {
+        stopRingtone()
+        getSystemService(NotificationManager::class.java).cancel(CALL_NOTIF_ID)
+        val prevState = callState
+        val peerAddr = callPeerAddress
+        val peerName = callPeerName
+        val startedAt = callStartTime
+
+        if (sendSignal && peerAddr.isNotBlank()) {
+            val thread = connections[peerAddr]
+            if (thread != null) {
+                Thread { thread.sendCallControl(PKT_CALL_END) }.start()
+            }
+        }
+
+        stopVoiceEngine()
+        callState = CALL_IDLE
+        callPeerAddress = ""
+        callPeerName = ""
+        callStartTime = 0L
+        isMuted = false
+        isSpeakerOn = false
+        notifyCallUi()
+
+        if (peerAddr.isNotBlank()) {
+            val summary = when {
+                prevState == CALL_ACTIVE && startedAt > 0L -> {
+                    val sec = ((System.currentTimeMillis() - startedAt) / 1000L).coerceAtLeast(1L)
+                    String.format("📞 مكالمة صوتية (%02d:%02d)", sec / 60L, sec % 60L)
+                }
+                logMissed -> "📞 مكالمة صوتية فائتة"
+                else -> "📞 مكالمة صوتية منتهية"
+            }
+            ChatStore.addMessage(
+                this, peerAddr, peerName,
+                ChatMessage(isMine = prevState == CALL_OUTGOING, text = summary, thumbPath = null, fullUri = null, isImage = false, timestamp = System.currentTimeMillis(), status = "sent"),
+                markUnread = logMissed
+            )
+            notifyUi()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVoiceEngine() {
+        stopVoiceEngine()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+
+        val sampleRate = 8000
+        val minRecBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val minPlayBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val recBufSize = maxOf(minRecBuf, 2048)
+        val playBufSize = maxOf(minPlayBuf, 2048)
+
+        try {
+            applyAudioRouting()
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                recBufSize
+            )
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            }
+
+            val player = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(playBufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            audioRecord = recorder
+            audioTrack = player
+            recorder.startRecording()
+            player.play()
+
+            micThread = Thread {
+                val frame = ByteArray(640)
+                while (callState == CALL_ACTIVE && !Thread.currentThread().isInterrupted) {
+                    val read = recorder.read(frame, 0, frame.size)
+                    if (read > 0 && !isMuted) {
+                        val thread = connections[callPeerAddress] ?: break
+                        if (!thread.sendAudioFrame(frame, read)) break
+                    }
+                }
+            }.also { it.start() }
+        } catch (_: Exception) {
+            stopVoiceEngine()
+        }
+    }
+
+    private fun stopVoiceEngine() {
+        try { micThread?.interrupt() } catch (_: Exception) { }
+        micThread = null
+        try { echoCanceler?.release() } catch (_: Exception) { }
+        echoCanceler = null
+        try { noiseSuppressor?.release() } catch (_: Exception) { }
+        noiseSuppressor = null
+        try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) { }
+        audioRecord = null
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) { }
+        audioTrack = null
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.isSpeakerphoneOn = false
+            am.mode = AudioManager.MODE_NORMAL
+        } catch (_: Exception) { }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyAudioRouting() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            am.isSpeakerphoneOn = isSpeakerOn
+        } catch (_: Exception) { }
+    }
     private fun handleOfflineQueueIntent(intent: Intent) {
         val addr = intent.getStringExtra(EXTRA_ADDRESS) ?: return
         val name = intent.getStringExtra(EXTRA_NAME) ?: addr
@@ -298,6 +513,7 @@ class MeshService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(CHANNEL_BG, "عمل التطبيق في الخلفية", NotificationManager.IMPORTANCE_LOW))
             nm.createNotificationChannel(NotificationChannel(CHANNEL_MSG, "الرسائل والصور الواردة", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_CALL, "المكالمات الصوتية الواردة", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
         }
     }
 
@@ -368,6 +584,10 @@ class MeshService : Service() {
         mainHandler.post { onStateChanged?.invoke() }
     }
 
+    private fun notifyCallUi() {
+        mainHandler.post { onCallStateChanged?.invoke() }
+    }
+
     private fun routeTextPacket(
         packetId: String, originAddr: String, originName: String,
         destAddr: String, destName: String, ttl: Int, text: String, excludeAddr: String?
@@ -380,9 +600,7 @@ class MeshService : Service() {
         var sent = false
         for ((peerAddr, thread) in connections) {
             if (peerAddr == excludeAddr) continue
-            if (thread.sendMeshText(packetId, originAddr, originName, destAddr, destName, ttl, text)) {
-                sent = true
-            }
+            if (thread.sendMeshText(packetId, originAddr, originName, destAddr, destName, ttl, text)) sent = true
         }
         return sent
     }
@@ -399,9 +617,7 @@ class MeshService : Service() {
         var sent = false
         for ((peerAddr, thread) in connections) {
             if (peerAddr == excludeAddr) continue
-            if (thread.sendMeshFile(packetId, originAddr, originName, destAddr, destName, ttl, fileName, bytes)) {
-                sent = true
-            }
+            if (thread.sendMeshFile(packetId, originAddr, originName, destAddr, destName, ttl, fileName, bytes)) sent = true
         }
         return sent
     }
@@ -422,12 +638,9 @@ class MeshService : Service() {
     }
 
     private fun broadcastKnownPeers() {
-        val known = ChatStore.getAllChats(this)
-            .map { Triple(it.address, it.name, it.hops) }
+        val known = ChatStore.getAllChats(this).map { Triple(it.address, it.name, it.hops) }
         if (known.isEmpty()) return
-        for ((_, thread) in connections) {
-            thread.sendPeerList(DEFAULT_TTL, known)
-        }
+        for ((_, thread) in connections) thread.sendPeerList(DEFAULT_TTL, known)
     }
 
     private fun flushStoredRelaysFor(targetAddr: String) {
@@ -455,6 +668,31 @@ class MeshService : Service() {
             }
             if (ok) ChatStore.removeRelayItem(this, pid)
         }
+    }
+
+    private fun showIncomingCallNotification(callerName: String) {
+        val callIntent = Intent(this, CallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        try { startActivity(callIntent) } catch (_: Exception) { }
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val pi = PendingIntent.getActivity(this, 88, callIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notif = NotificationCompat.Builder(this, CHANNEL_CALL)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("مكالمة صوتية واردة")
+            .setContentText("يتصل بك $callerName عبر OfflineMesh")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setFullScreenIntent(pi, true)
+            .setContentIntent(pi)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(CALL_NOTIF_ID, notif)
     }
 
     private fun showMessageNotification(chatAddr: String, title: String, body: String) {
@@ -541,8 +779,47 @@ class MeshService : Service() {
                         PKT_FILE -> handleIncomingFile()
                         PKT_ACK -> handleIncomingAck()
                         PKT_PEERS -> handleIncomingPeers()
+                        PKT_CALL_INVITE -> {
+                            if (callState != CALL_IDLE) {
+                                sendCallControl(PKT_CALL_END)
+                            } else {
+                                callState = CALL_INCOMING
+                                callPeerAddress = peerAddress
+                                callPeerName = peerName
+                                callStartTime = 0L
+                                isMuted = false
+                                isSpeakerOn = false
+                                startRingtone()
+                                showIncomingCallNotification(peerName)
+                                notifyCallUi()
+                            }
+                        }
+                        PKT_CALL_ACCEPT -> {
+                            if (callState == CALL_OUTGOING && callPeerAddress == peerAddress) {
+                                callState = CALL_ACTIVE
+                                callStartTime = System.currentTimeMillis()
+                                startVoiceEngine()
+                                notifyCallUi()
+                            }
+                        }
+                        PKT_CALL_END -> {
+                            if (callPeerAddress == peerAddress) {
+                                endCallInternal(sendSignal = false, logMissed = callState == CALL_INCOMING)
+                            }
+                        }
+                        PKT_AUDIO -> {
+                            val len = inS.readInt()
+                            val buf = ByteArray(len)
+                            inS.readFully(buf)
+                            if (callState == CALL_ACTIVE && callPeerAddress == peerAddress) {
+                                try { audioTrack?.write(buf, 0, len) } catch (_: Exception) { }
+                            }
+                        }
                     }
                 } catch (_: IOException) {
+                    if (callPeerAddress == peerAddress) {
+                        endCallInternal(sendSignal = false, logMissed = false)
+                    }
                     connections.remove(peerAddress)
                     connectedPeers.remove(peerAddress)
                     startInForeground("شبكة Mesh نشطة (${connections.size} هواتف متصلة)")
@@ -701,6 +978,21 @@ class MeshService : Service() {
             }
         }
 
+        fun sendCallControl(pktType: Int) {
+            try {
+                synchronized(outS) { outS.writeInt(pktType); outS.flush() }
+            } catch (_: IOException) { }
+        }
+
+        fun sendAudioFrame(buf: ByteArray, len: Int): Boolean {
+            return try {
+                synchronized(outS) {
+                    outS.writeInt(PKT_AUDIO); outS.writeInt(len); outS.write(buf, 0, len); outS.flush()
+                }
+                true
+            } catch (_: IOException) { false }
+        }
+
         fun sendHello(observedPeerAddr: String, myName: String) {
             try {
                 synchronized(outS) {
@@ -797,6 +1089,7 @@ class MeshService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        endCallInternal(sendSignal = false, logMissed = false)
         mainHandler.removeCallbacks(retryRunnable)
         try { unregisterReceiver(btReceiver) } catch (_: Exception) {}
         acceptThread?.cancel(); acceptThread = null
